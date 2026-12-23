@@ -64,6 +64,15 @@ async function handleRequest(request: Request) {
       Authorization: authHeader,
     };
 
+    if (
+      request.method === 'GET' &&
+      /^v1\/conversations\/[^/]+$/.test(path) &&
+      !requestUrl.searchParams.has('status_poll') &&
+      request.headers.get('X-Omi-Recording-Detail') === '1'
+    ) {
+      headers['X-Omi-Recording-Detail'] = '1';
+    }
+
     // Forward custom headers for FCM token registration and create retries
     const appPlatform = request.headers.get('X-App-Platform');
     const deviceIdHash = request.headers.get('X-Device-Id-Hash');
@@ -105,7 +114,22 @@ async function handleRequest(request: Request) {
       }
     }
 
-    const response = await fetch(url, fetchOptions);
+    const response = await fetch(url, fetchOptions).catch((error: unknown) => {
+      // Search is a read despite using POST. Only replay its buffered request
+      // when Bun reports a reset before the upstream response headers arrived.
+      if (
+        path === 'v1/conversations/search' &&
+        request.method === 'POST' &&
+        typeof fetchOptions.body === 'string' &&
+        !request.signal.aborted &&
+        error instanceof Error &&
+        'code' in error &&
+        error.code === 'ECONNRESET'
+      ) {
+        return fetch(url, fetchOptions);
+      }
+      throw error;
+    });
 
     // Handle 204 No Content responses (common for DELETE)
     if (response.status === 204) {
@@ -118,12 +142,28 @@ async function handleRequest(request: Request) {
     // Handle download/streaming responses (e.g., data export) — pass body through without buffering
     const contentDisposition = response.headers.get('content-disposition');
     if (contentDisposition) {
+      const downloadHeaders = forwardedResponseHeaders(response, {
+        'Content-Type': responseContentType || 'application/octet-stream',
+        'Content-Disposition': contentDisposition,
+      });
+      if (
+        path.startsWith('v1/sync/audio/') &&
+        response.headers.get('cache-control') === 'private, no-store'
+      ) {
+        downloadHeaders.set('Cache-Control', 'private, no-store');
+      }
+      if (
+        path === 'v1/users/export' &&
+        requestUrl.searchParams.get('stream') === 'true'
+      ) {
+        for (const name of ['Cache-Control', 'X-Accel-Buffering']) {
+          const value = response.headers.get(name);
+          if (value !== null) downloadHeaders.set(name, value);
+        }
+      }
       return new Response(response.body, {
         status: response.status,
-        headers: forwardedResponseHeaders(response, {
-          'Content-Type': responseContentType || 'application/octet-stream',
-          'Content-Disposition': contentDisposition,
-        }),
+        headers: downloadHeaders,
       });
     }
 

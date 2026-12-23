@@ -1,3 +1,4 @@
+from utils.conversations.layer import read_product as read_product_conversation
 import logging
 
 from utils.conversations import transcribing_hold
@@ -20,7 +21,7 @@ from models.folder import (
     BulkMoveConversationsResponse,
 )
 from models.conversation import Conversation, ConversationMutationResponse
-from utils.conversations.render import redact_conversations_for_list
+from utils.conversations.render import redact_conversation_for_list
 from utils.other import endpoints as auth
 
 logger = logging.getLogger(__name__)
@@ -156,14 +157,15 @@ def get_folder_conversations(
     conversations = folders_db.get_conversations_in_folder(
         uid, folder_id, limit=limit, offset=offset, include_discarded=include_discarded
     )
-    conversations = [transcribing_hold.project(row) for row in conversations]
-    redact_conversations_for_list(conversations)
     # Validate each record individually so one malformed/legacy conversation doesn't fail the whole list
     # with a 500.
     valid_conversations: List[Conversation] = []
     for conv in conversations:
         try:
-            valid_conversations.append(Conversation.model_validate(conv))
+            prepared = conversations_db.prepare_conversation_for_read(conv, uid, defer_home_title=True)
+            if prepared is not None:
+                projected = transcribing_hold.project(prepared)
+                valid_conversations.append(Conversation.model_validate(redact_conversation_for_list(projected)))
         except ValidationError as e:
             invalid_fields = [err['loc'][0] for err in e.errors() if err.get('loc')]
             logger.warning(f"Skipping invalid conversation in folder {folder_id} for uid {uid}: {invalid_fields}")
@@ -178,7 +180,7 @@ def move_conversation_to_folder(
     conversation_id: str, request: MoveConversationRequest, uid: str = Depends(auth.get_current_user_uid)
 ):
     """Move a conversation to a different folder."""
-    conversation = conversations_db.get_conversation(uid, conversation_id)
+    conversation = read_product_conversation(conversations_db.get_conversation, uid, conversation_id)
     if not conversation or conversation.get('deleted', False):
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conversation.get('is_locked', False):
@@ -192,7 +194,7 @@ def move_conversation_to_folder(
     moved = folders_db.move_conversation_to_folder(uid, conversation_id, request.folder_id)
     if moved is False:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    fresh_conversation = conversations_db.get_conversation(uid, conversation_id)
+    fresh_conversation = read_product_conversation(conversations_db.get_conversation, uid, conversation_id)
     if not fresh_conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {"status": "ok", "conversation": fresh_conversation}
@@ -213,7 +215,7 @@ def bulk_move_conversations(
 
     # Validate none of the conversations are locked or deleted
     for conv_id in request.conversation_ids:
-        conv = conversations_db.get_conversation(uid, conv_id)
+        conv = read_product_conversation(conversations_db.get_conversation, uid, conv_id)
         if not conv or conv.get('deleted', False):
             raise HTTPException(status_code=404, detail=f"Conversation {conv_id} not found")
         if conv.get('is_locked', False):

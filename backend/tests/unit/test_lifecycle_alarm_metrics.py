@@ -8,6 +8,7 @@ import pytest
 from prometheus_client import CollectorRegistry, generate_latest
 
 from database import lifecycle_metrics_queries as queries
+from database.firestore_retry import FIRESTORE_NO_RETRY
 from testing.hermetic_network import block_outbound_network
 from utils.lifecycle_metrics import COHORT_START, PhaseMetrics
 
@@ -36,7 +37,8 @@ class Query:
         return self
 
     def limit(self, cap):
-        assert 0 < cap <= 20001
+        # Aggregation caps may be large (billed per 1,000 index entries); stream() bounds document reads.
+        assert 0 < cap <= 1_000_000
         return replace(self, cap=cap)
 
     def document(self, key):
@@ -59,7 +61,7 @@ class Query:
 
     def stream(self, **kwargs):
         assert self.cap <= 1000
-        assert kwargs == {'timeout': 10, 'retry': None}
+        assert kwargs == {'timeout': 10, 'retry': FIRESTORE_NO_RETRY}
         self.client.reads.append(self)
         return [
             SimpleNamespace(to_dict=lambda row=row: row, reference=SimpleNamespace(path=path))
@@ -67,7 +69,11 @@ class Query:
         ]
 
     def count(self):
-        return SimpleNamespace(get=lambda **kwargs: [[SimpleNamespace(value=len(self.rows()))]])
+        def get(**kwargs):
+            assert kwargs == {'timeout': 10, 'retry': FIRESTORE_NO_RETRY}
+            return [[SimpleNamespace(value=len(self.rows()))]]
+
+        return SimpleNamespace(get=get)
 
 
 class Client:
@@ -143,6 +149,23 @@ def test_completed_receipts_cannot_fill_enrichment_active_page():
     assert queries.enrichment(client, now)['fresh'] == (4000, 1, False)
 
 
+def test_enrichment_tolerates_malformed_nested_policy_metadata():
+    now = COHORT_START + 10_000
+    client = Client(
+        sync_reprocess_outbox=entries(
+            [
+                {
+                    'summary_lane': 'fresh',
+                    'first_pending_at': now - 4000,
+                    'due_at': now,
+                    'first_summary_policy': 'legacy-policy-shape',
+                }
+            ]
+        )
+    )
+    assert queries.enrichment(client, now)['fresh'] == (4000, 1, False)
+
+
 def test_enrichment_fresh_cohort_excludes_dormant_and_old_rows():
     now = COHORT_START + 20_000
     client = Client(
@@ -209,6 +232,19 @@ def test_sampler_retains_previous_values_and_freshness_on_error(caplog):
     assert 'private' not in generate_latest(registry).decode()
     metrics.refresh(1600, lambda: {'sealed': (0, 0, False)})
     assert registry.get_sample_value('synthetic_phase_observed_at_seconds') == 1600
+
+
+def test_sampler_logs_stage_and_bounded_missing_attribute_without_error_details(caplog):
+    registry = CollectorRegistry()
+    metrics = PhaseMetrics('synthetic_phase', ['state'], registry=registry)
+
+    def fail():
+        raise AttributeError('private-user@example.invalid', name='get')
+
+    metrics.refresh(1000, fail)
+    assert 'stage=synthetic_phase' in caplog.text
+    assert 'missing_attribute=get' in caplog.text
+    assert 'private-user' not in caplog.text
 
 
 def test_first_failed_sample_remains_never_observed_and_calls_are_throttled():
@@ -301,3 +337,56 @@ def test_record_pending_head_lever_cohorts_per_replica(monkeypatch):
     monkeypatch.delenv('HOSTNAME')
     monkeypatch.delenv('K_REVISION', raising=False)
     assert queries._replica_key('batch_pipeline_prod') == 'batch_pipeline_prod'
+
+
+def test_vendor_held_counts_each_reason_and_the_oldest_age():
+    from utils.observability.reasons import VendorHoldReason
+
+    now = COHORT_START + 50_000
+    client = Client(
+        batch_pipeline_prod_jobs=entries(
+            [
+                {'state': 'vendor_held', 'vendor_hold.reason': 'funds_refusal', 'enqueued_at': now - 9000},
+                {'state': 'vendor_held', 'vendor_hold.reason': 'funds_refusal', 'enqueued_at': now - 100},
+                {'state': 'vendor_held', 'vendor_hold.reason': 'cap_reached', 'enqueued_at': now - 50},
+                # A row with no recognised reason still counts, as unknown.
+                {'state': 'vendor_held', 'enqueued_at': now - 10},
+                {'state': 'provider_pending', 'vendor_hold.reason': 'funds_refusal', 'enqueued_at': now - 99_000},
+            ]
+        )
+    )
+    counts, age, truncated = queries.vendor_held(client, 'batch_pipeline_prod', now)
+    assert counts[VendorHoldReason.FUNDS_REFUSAL] == 2
+    assert counts[VendorHoldReason.CAP_REACHED] == 1
+    assert counts[VendorHoldReason.UNKNOWN] == 1
+    assert counts[VendorHoldReason.NO_HEALTHY_VENDOR] == 0
+    assert set(counts) == set(VendorHoldReason)
+    assert age == 9000 and truncated is False
+    # One document read (the head); everything else is an aggregation.
+    assert len(client.reads) == 1
+
+
+def test_vendor_held_empty_stock_reads_zero_without_reason_counts():
+    client = Client(batch_pipeline_prod_jobs=entries([{'state': 'ready', 'enqueued_at': 1.0}]))
+    counts, age, truncated = queries.vendor_held(client, 'batch_pipeline_prod', COHORT_START + 10)
+    assert set(counts.values()) == {0} and age == 0.0 and truncated is False
+
+
+def test_provider_stage_stock_includes_old_rows_and_both_states():
+    now = COHORT_START + 50_000
+    client = Client(
+        batch_pipeline_prod_jobs=entries(
+            [
+                # All epochs: a week-old pending row is exactly the stock the timeliness alarm leaves out.
+                {'state': 'provider_pending', 'enqueued_at': now - 7 * 86400},
+                {'state': 'provider_pending', 'enqueued_at': now - 60},
+                {'state': 'provider_running', 'enqueued_at': now - 30},
+                {'state': 'vendor_held', 'enqueued_at': now - 9 * 86400},
+            ]
+        )
+    )
+    assert queries.provider_stage(client, 'batch_pipeline_prod', now) == {
+        'provider_pending': (2, 7 * 86400),
+        'provider_running': (1, 30),
+    }
+    assert len(client.reads) == 2

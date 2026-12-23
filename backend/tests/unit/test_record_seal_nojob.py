@@ -76,7 +76,17 @@ def test_dry_run_counts_only_and_atomic_idempotent_apply(source):
     assert apply(source, result) == {'sealed_registered': 1}
     transaction = client.transactions[-1]
     assert transaction.sets[0][0] == JOB_PATH
-    assert transaction.updates == [(PATH, {'record_upload_sessions': {}, 'record_audio_closed': True})]
+    assert transaction.updates == [
+        (
+            PATH,
+            {
+                'record_upload_sessions': {},
+                'record_audio_closed': True,
+                'record_sealed_at': 1000,
+                'record_admitted_at': 1000,
+            },
+        )
+    ]
     assert client.rows[PATH]['content'] == 'untouched'
     assert client.rows[JOB_PATH]['state'] == 'record_pending'
     assert client.rows[JOB_PATH]['record_snapshot']['finished_at'] == client.rows[PATH]['finished_at']
@@ -246,6 +256,8 @@ def cli():
     ],
 )
 def test_cli_tiers_before_any_client_access(monkeypatch, tier, apply_mode, allowed):
+    # The CLI sets prod directly. Track the stage so teardown restores it even on early exit.
+    monkeypatch.setenv('OMI_ENV_STAGE', 'dev')
     monkeypatch.setenv('GCP_AGENT_TIER', tier)
     monkeypatch.delenv('FIRESTORE_EMULATOR_HOST', raising=False)
     reached = Mock(side_effect=RuntimeError('stop before network'))
@@ -359,3 +371,13 @@ def test_private_cursor_permissions_and_rejects_public_directory(tmp_path, monke
     directory.chmod(0o755)
     with pytest.raises(ValueError):
         module.write_cursor(path, SCOPE[0])
+
+
+def test_pause_between_plan_and_apply_does_not_block_registration(source):
+    from database import record_pause_custody as custody
+
+    _, client, _ = source
+    result = plan(source)
+    client.rows[PATH][custody.EXPOSED] = True
+    assert apply(source, result) == {'sealed_registered': 1}
+    assert client.rows[PATH][custody.SEALED] and client.rows[JOB_PATH][custody.EXPOSED]

@@ -7,15 +7,13 @@ const mocks = vi.hoisted(() => ({
 
   selected: vi.fn(),
   succeeded: vi.fn(),
+  checkout: vi.fn(async () => ({ url: 'https://checkout.stripe.test/pro' })),
   upgrade: vi.fn(async () => ({ status: 'success' })),
-  subscription: {
-    plan: 'plus',
-    status: 'active',
-    is_unlimited: true,
-    current_price_id: 'price_plus',
-    transcription_seconds_limit: 90000,
-    transcription_seconds_used: 45000,
-  } as Record<string, unknown>,
+  cancel: vi.fn(async () => ({
+    status: 'ok',
+    message: 'Subscription scheduled for cancellation.',
+  })),
+  subscription: {} as Record<string, unknown>,
 }));
 vi.mock('@tschk/moonshine-next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -37,6 +35,7 @@ vi.mock('@/components/auth/AuthProvider', () => ({
 }));
 vi.mock('@/lib/analytics/subscriptionFunnel', () => ({
   trackPaywallOpened: mocks.opened,
+  trackCheckoutOpened: vi.fn(),
   trackUpgradePlanSelected: mocks.selected,
   trackUpgradeSucceeded: mocks.succeeded,
 }));
@@ -69,13 +68,27 @@ vi.mock('@/lib/api', () => ({
           ],
     };
   }),
+  createCheckoutSession: mocks.checkout,
   upgradeSubscription: mocks.upgrade,
+  cancelSubscription: mocks.cancel,
+}));
+vi.mock('@/lib/planStorefrontGate', () => ({
+  PlanStorefrontGate: { sheetEnabled: async () => false },
 }));
 import { SettingsPage, UsageSectionContent } from '../SettingsPage';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.emptyPlans = false;
+  mocks.subscription = {
+    plan: 'plus',
+    status: 'active',
+    is_unlimited: true,
+    stripe_subscription_id: 'sub_plus',
+    current_price_id: 'price_plus',
+    transcription_seconds_limit: 90000,
+    transcription_seconds_used: 45000,
+  };
 });
 
 describe('Account billing keeps paid identity separate from the allowance', () => {
@@ -128,6 +141,48 @@ describe('Account billing keeps paid identity separate from the allowance', () =
       expect(mocks.opened).toHaveBeenCalledExactlyOnceWith('usage_page', 'plus'),
     );
   });
+  it('treats the cancel endpoint\'s "ok" answer as a recorded cancellation', async () => {
+    const onSubscriptionUpdate = vi.fn();
+    render(
+      <UsageSectionContent
+        allUsage={null}
+        subscription={
+          {
+            plan: 'plus',
+            status: 'active',
+            is_unlimited: true,
+            cancel_at_period_end: false,
+            stripe_subscription_id: 'sub_plus',
+            current_price_id: 'price_plus',
+          } as Parameters<typeof UsageSectionContent>[0]['subscription']
+        }
+        onSubscriptionUpdate={onSubscriptionUpdate}
+        cachedPlans={
+          [
+            {
+              id: 'price_plus',
+              plan_id: 'plus',
+              title: 'Plus Monthly',
+              interval: 'month',
+              price_string: '$17.99/mo',
+            },
+          ] as Parameters<typeof UsageSectionContent>[0]['cachedPlans']
+        }
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel Subscription' }));
+    // This page's confirm dialog is a plain panel: its button is the second of the name.
+    expect(
+      await screen.findByRole('heading', { name: 'Cancel Subscription?' }),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'Cancel Subscription' }).at(-1)!,
+    );
+    await waitFor(() => expect(onSubscriptionUpdate).toHaveBeenCalled());
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Subscription scheduled for cancellation.')).toBeNull();
+  });
   it('does not record a paywall when no pricing choices are available', async () => {
     mocks.emptyPlans = true;
     mocks.subscription = { plan: 'plus', status: 'active' };
@@ -152,5 +207,67 @@ describe('Account billing keeps paid identity separate from the allowance', () =
     await waitFor(() =>
       expect(mocks.opened).toHaveBeenCalledExactlyOnceWith('usage_page', 'basic'),
     );
+  });
+
+  it('passes a legacy code to annual Checkout from the Basic plan grid', async () => {
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => ({} as Window)),
+    );
+    try {
+      mocks.subscription = { plan: 'basic', status: 'active', is_unlimited: false };
+      render(<SettingsPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'See plans' }));
+      // Let the grid's default plan selection effect settle before changing it.
+      await waitFor(() =>
+        expect(mocks.opened).toHaveBeenCalledExactlyOnceWith('usage_page', 'basic'),
+      );
+      fireEvent.click(await screen.findByRole('button', { name: /Unlimited Annual/ }));
+      fireEvent.change(screen.getByRole('textbox', { name: /Promotion code/ }), {
+        target: { value: 'ANNUAL-GIFT' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Continue to Payment' }));
+      await waitFor(() =>
+        expect(mocks.checkout).toHaveBeenCalledWith('price_unlimited', 'ANNUAL-GIFT'),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('routes a non-Stripe granted Plus plan through checkout-session instead of upgrade-subscription', async () => {
+    const openSpy = vi.fn(() => ({} as Window));
+    vi.stubGlobal('open', openSpy);
+    try {
+      mocks.subscription = {
+        plan: 'plus',
+        status: 'active',
+        is_unlimited: true,
+        stripe_subscription_id: undefined,
+        current_price_id: undefined,
+        current_period_end: Math.floor(Date.UTC(2027, 3, 30, 19, 2, 54) / 1000),
+        transcription_seconds_limit: 90000,
+        transcription_seconds_used: 92820,
+      };
+      render(<SettingsPage />);
+      expect(await screen.findByRole('heading', { name: 'Plus' })).toBeTruthy();
+      expect(screen.getByText(/Active until Apr 30, 2027/)).toBeTruthy();
+      expect(screen.queryByText(/Renews/)).toBeNull();
+      expect(
+        screen.queryByRole('button', { name: 'Manage Billing & Invoices' }),
+      ).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Cancel Subscription' })).toBeNull();
+
+      // The grid selects the server's current plan in an effect after the plans
+      // fetch resolves; wait for that selection before choosing another plan.
+      await screen.findByRole('button', { name: 'Current Plan' });
+      fireEvent.click(screen.getByRole('button', { name: /Unlimited Annual/ }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Continue to Payment' }));
+      await waitFor(() => expect(mocks.checkout).toHaveBeenCalledWith('price_unlimited'));
+      expect(mocks.upgrade).not.toHaveBeenCalled();
+      expect(openSpy).toHaveBeenCalledWith('https://checkout.stripe.test/pro', '_blank');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

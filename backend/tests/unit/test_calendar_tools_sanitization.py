@@ -108,6 +108,15 @@ def _calendar_module():
         GoogleAPIError=GoogleAPIError,
         refresh_google_token=MagicMock(),
     )
+    google_transport = _module(
+        "utils.retrieval.google_transport",
+        google_api_request=AsyncMock(),
+        GoogleAPIError=GoogleAPIError,
+    )
+    observability_fallback = _module(
+        "utils.observability.fallback",
+        record_fallback=MagicMock(),
+    )
     telemetry = _module(
         "utils.integration_telemetry",
         GOOGLE_CALENDAR="google_calendar",
@@ -117,6 +126,9 @@ def _calendar_module():
         emit_sync_succeeded=MagicMock(),
     )
     stubs = {
+        "database.google_calendar_preferences": _module(
+            "database.google_calendar_preferences", get_selections=lambda _uid: {}
+        ),
         "httpx": httpx,
         "langchain_core": _package("langchain_core"),
         "langchain_core.tools": langchain_tools,
@@ -130,13 +142,32 @@ def _calendar_module():
         "utils.executors": executors,
         "utils.http_client": http_client,
         "utils.retrieval": _package("utils.retrieval"),
+        "utils.retrieval.google_transport": google_transport,
+        "utils.observability": _package("utils.observability"),
+        "utils.observability.fallback": observability_fallback,
         "utils.retrieval.tools": _package("utils.retrieval.tools"),
+        # Device calendar not connected: these tests cover the Google Calendar paths only.
+        "utils.retrieval.tools.device_calendar_events": _module(
+            "utils.retrieval.tools.device_calendar_events",
+            read_device_events=lambda *_args, **_kwargs: None,
+            merge_events=lambda primary, _extra: list(primary),
+            event_start=lambda _event: None,
+        ),
         "utils.retrieval.tools.integration_base": integration_base,
         "utils.retrieval.tools.google_utils": google_utils,
         "utils.integration_telemetry": telemetry,
     }
 
     with stub_modules(stubs):
+        load_module_fresh("utils.google_calendar_identity", str(BACKEND_DIR / "utils/google_calendar_identity.py"))
+        load_module_fresh(
+            "utils.retrieval.google_calendar_catalog_cache",
+            str(BACKEND_DIR / "utils/retrieval/google_calendar_catalog_cache.py"),
+        )
+        load_module_fresh(
+            "utils.retrieval.google_calendar_selection",
+            str(BACKEND_DIR / "utils/retrieval/google_calendar_selection.py"),
+        )
         load_module_fresh("utils.log_sanitizer", str(BACKEND_DIR / "utils" / "log_sanitizer.py"))
         model_text = load_module_fresh("utils.model_text", str(BACKEND_DIR / "utils" / "model_text.py"))
         load_module_fresh("utils.user_clock", str(BACKEND_DIR / "utils" / "user_clock.py"))
@@ -689,6 +720,109 @@ class TestCalendarToolsSanitization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Error searching My Contacts: code=", logged)
         self.assertIn("Error searching Other Contacts: code=", logged)
         self.assertNotIn(self.SENSITIVE, logged)
+
+
+def _parse_iso(field_name, value, tz_required_msg):
+    """Mirror of integration_base.parse_iso_with_tz (stubbed module-wide above)."""
+    if not value:
+        return None, None
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    return (dt, None) if dt.tzinfo else (None, f"Error: {field_name} must include timezone {tz_required_msg}: {value}")
+
+
+class TestUpdateCalendarEventReschedule(unittest.IsolatedAsyncioTestCase):
+    """update_calendar_event_tool must carry new_start/new_end into the Google PATCH body."""
+
+    CURRENT = {
+        "id": "evt_1",
+        "summary": "Standup",
+        "start": {"dateTime": "2026-09-28T10:00:00Z"},
+        "end": {"dateTime": "2026-09-28T10:30:00Z"},
+        "attendees": [],
+    }
+
+    def _patches(self, api):
+        return (
+            patch.object(ct, "prepare_access", return_value=("uid_123", {"access_token": "token"}, "token", None)),
+            patch.object(ct, "parse_iso_with_tz", side_effect=_parse_iso),
+            patch.object(ct, "get_google_calendar_event", new=AsyncMock(return_value=dict(self.CURRENT))),
+            patch.object(ct, "google_api_request", api),
+        )
+
+    async def test_reschedule_sends_start_and_end(self):
+        api = AsyncMock(return_value={"summary": "Standup"})
+        p1, p2, p3, p4 = self._patches(api)
+        with p1, p2, p3, p4:
+            result = await ct.update_calendar_event_tool.func(
+                event_id="evt_1", new_start="2026-09-29T15:00:00+02:00", new_end="2026-09-29T16:00:00+02:00"
+            )
+        body = api.call_args.kwargs["body"]
+        self.assertEqual("2026-09-29T13:00:00Z", body["start"]["dateTime"])
+        self.assertEqual("2026-09-29T14:00:00Z", body["end"]["dateTime"])
+        self.assertIn("Successfully updated", result)
+        self.assertIn("Time:", result)
+
+    async def test_new_start_alone_keeps_the_event_duration(self):
+        api = AsyncMock(return_value={"summary": "Standup"})
+        p1, p2, p3, p4 = self._patches(api)
+        with p1, p2, p3, p4:
+            await ct.update_calendar_event_tool.func(event_id="evt_1", new_start="2026-09-29T15:00:00Z")
+        body = api.call_args.kwargs["body"]
+        self.assertEqual("2026-09-29T15:00:00Z", body["start"]["dateTime"])
+        self.assertEqual("2026-09-29T15:30:00Z", body["end"]["dateTime"])
+
+    async def test_token_refresh_retry_keeps_the_time_change(self):
+        api = AsyncMock(side_effect=[GoogleAPIError("expired", is_auth_error=True), {"summary": "Renamed"}])
+        p1, p2, p3, p4 = self._patches(api)
+        with p1, p2, p3, p4, patch.object(ct, "refresh_google_token", new=AsyncMock(return_value="fresh")):
+            result = await ct.update_calendar_event_tool.func(
+                event_id="evt_1", title="Renamed", new_start="2026-09-29T15:00:00Z", new_end="2026-09-29T16:00:00Z"
+            )
+        self.assertEqual(2, api.call_count)
+        retry = api.call_args_list[1]
+        self.assertEqual("fresh", retry.args[2])
+        self.assertEqual("2026-09-29T15:00:00Z", retry.kwargs["body"]["start"]["dateTime"])
+        self.assertEqual("2026-09-29T16:00:00Z", retry.kwargs["body"]["end"]["dateTime"])
+        self.assertEqual("Renamed", retry.kwargs["body"]["summary"])
+        self.assertIn("Successfully updated", result)
+
+    async def test_search_window_with_title_only_does_not_move_the_event(self):
+        api = AsyncMock(return_value={"summary": "Renamed"})
+        p1, p2, p3, p4 = self._patches(api)
+        search = AsyncMock(return_value=[dict(self.CURRENT)])
+        with p1, p2, p3, p4, patch.object(ct, "get_google_calendar_events", new=search):
+            await ct.update_calendar_event_tool.func(
+                event_title="Standup", start_date="2026-09-28T00:00:00Z", title="Renamed"
+            )
+        body = api.call_args.kwargs["body"]
+        self.assertEqual({"summary": "Renamed"}, body)
+
+    async def test_no_mutable_fields_returns_a_clear_message(self):
+        api = AsyncMock()
+        p1, p2, p3, p4 = self._patches(api)
+        with p1, p2, p3, p4:
+            result = await ct.update_calendar_event_tool.func(event_id="evt_1")
+        api.assert_not_called()
+        self.assertTrue(result.startswith("Error: No changes were provided."), result)
+
+    async def test_new_start_alone_on_all_day_event_asks_for_new_end(self):
+        api = AsyncMock()
+        p1, p2, p3, p4 = self._patches(api)
+        all_day = {"id": "evt_1", "summary": "Offsite", "start": {"date": "2026-09-28"}, "end": {"date": "2026-09-29"}}
+        with p1, p2, p3, p4, patch.object(ct, "get_google_calendar_event", new=AsyncMock(return_value=all_day)):
+            result = await ct.update_calendar_event_tool.func(event_id="evt_1", new_start="2026-09-30T00:00:00Z")
+        api.assert_not_called()
+        self.assertEqual("Error: Could not keep this event's duration. Please also provide new_end.", result)
+
+    async def test_end_before_start_is_rejected(self):
+        api = AsyncMock()
+        p1, p2, p3, p4 = self._patches(api)
+        with p1, p2, p3, p4:
+            result = await ct.update_calendar_event_tool.func(
+                event_id="evt_1", new_start="2026-09-29T16:00:00Z", new_end="2026-09-29T15:00:00Z"
+            )
+        api.assert_not_called()
+        self.assertEqual("Error: new_end must be after new_start.", result)
 
 
 if __name__ == "__main__":

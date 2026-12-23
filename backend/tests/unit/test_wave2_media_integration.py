@@ -132,7 +132,6 @@ async def test_completed_media_replay_does_not_run_derived_effects(monkeypatch, 
         finalizer.lifecycle_service, 'claim_finalization_fanout', lambda *_: {'status': 'claimed', 'fanout_key': 'key'}
     )
     monkeypatch.setattr(finalizer.lifecycle_service, 'complete_finalization_fanout', MagicMock(return_value=True))
-    monkeypatch.setattr(finalizer, '_maybe_start_shadow', lambda *_: None)
     monkeypatch.setattr(finalizer, 'schedule_person_voice_learning_retry', lambda *_: None)
     monkeypatch.setattr(finalizer, 'smart_merge_step', AsyncMock(return_value=False))
     for name in ['process_conversation', 'extract_memories']:
@@ -142,7 +141,6 @@ async def test_completed_media_replay_does_not_run_derived_effects(monkeypatch, 
     monkeypatch.setattr(finalizer, 'record_finalized_meeting_receipt', MagicMock())
     monkeypatch.setattr(finalizer, 'link_duplicate_captures', MagicMock())
     monkeypatch.setattr(finalizer, '_save_summary_vector_fail_soft', MagicMock())
-    monkeypatch.setattr(finalizer, '_episode_after_finalization', AsyncMock())
     monkeypatch.setattr(
         finalizer,
         'resolve_frame_request_authority',

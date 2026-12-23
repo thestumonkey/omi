@@ -21,8 +21,9 @@ The contract the backend requires (do not break these):
 | Body | must contain a `<!-- KEY_VALUE_START … KEY_VALUE_END -->` block with `release_firmware_version` |
 
 The firmware version is read from `CONFIG_BT_DIS_FW_REV_STR` in
-[`omi/firmware/omi/omi.conf`](../../omi/omi.conf) (the build copies `omi.conf`
-→ `prj.conf`, so this string is also baked into the binary's BLE DIS).
+[`omi/firmware/omi/omi.conf`](../../omi/omi.conf); `cv1_release.py prepare`
+syncs both `CONFIG_BT_DIS_FW_REV_STR` and `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION`,
+and `build-cv1.sh` passes `-Domi_CONF_FILE=omi.conf` directly (no `prj.conf` copy).
 
 ## Releasing a new CV1 version
 
@@ -37,12 +38,17 @@ and reserved emergency-revert versions.
 ## Scripts
 
 - `build-cv1.sh` — runs inside `ghcr.io/zephyrproject-rtos/ci` (firmware bind-mounted
-  at `/omi/firmware`): west init/update of NCS v2.9.0, `cp omi.conf prj.conf`, and
+  at `/omi/firmware`): west init/update of NCS v2.9.0, image-scoped `omi_CONF_FILE=omi.conf`, and
   `west build … --sysbuild` (MCUboot-signed). Mirrors [`omi/firmware/omi/BUILD.md`](../../omi/BUILD.md).
   Outputs `dfu_application.zip`, `merged.hex`, `merged_CPUNET.hex`.
 - `cv1_release.py` — validates inputs, packages QA bytes, verifies provenance and promotes them.
 - `test_cv1_release.py` — offline packaging and promotion contract tests.
 - `make-release-body.sh` — renders the GitHub Release body + `KEY_VALUE` block.
+
+`cv1_bootloader.py` strictly parses and hashes every staged HEX at stage, promotion
+and publish. App-core HEX carries the pinned jig-qualified MCUboot plus the exact staged OTA
+app. CI must reproduce the approved build hash; equivalence/rebuild evidence is
+uploaded separately from release assets. See [the bootloader runbook](../../docs/cv1-bootloader.md).
 
 ## Notes
 

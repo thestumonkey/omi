@@ -10,6 +10,7 @@ import asyncio
 import math
 import os
 import time
+from collections import deque
 from uuid import UUID
 
 import httpx
@@ -17,6 +18,7 @@ from config.batch_language_recovery import MAX_AUDIO_SECONDS, allowed
 from config.batch_pipeline import second_multilingual_enabled
 from config.prerecorded_stt import SONIOX_HELD_RECOVERY_MODEL, require_provider_environment
 from utils.http_client import get_stt_client, get_stt_semaphore
+from utils.stt import long_finish_metrics
 
 from config.stt_provider_policy import (
     normalized_stt_language,
@@ -30,6 +32,13 @@ BASE_URL = 'https://api.soniox.com/v1'
 MODEL = SONIOX_HELD_RECOVERY_MODEL
 DEADLINE_SECONDS = 120
 MAX_HTTP_ATTEMPTS = 3
+MAX_BOUNDED_UNIT_SECONDS = 7200
+# A refused transcription DELETE (429, or still processing at the deadline) is
+# retried by later calls. Ids are never persisted, so a leaked transcription is
+# an orphan that counts toward Soniox's 2,000 stored-transcription cap; at the
+# cap every create is refused with 429 (2026-11-13).
+DEFERRED_CLEANUP_PER_CALL = 3
+_DEFERRED_CLEANUP: deque[str] = deque(maxlen=2000)
 
 
 ERROR_KINDS = frozenset(
@@ -69,6 +78,29 @@ def _typed(error: BaseException, submitted: bool) -> SonioxBatchError:
     if isinstance(error, (KeyError, TypeError, ValueError)):
         return SonioxBatchError('invalid_response', submitted=submitted)
     return SonioxBatchError('error', submitted=submitted)
+
+
+def _cleanup_paths(transcription_id, file_id) -> list[str]:
+    paths = [
+        path
+        for path in (
+            f'/transcriptions/{transcription_id}' if transcription_id else None,
+            f'/files/{file_id}' if file_id else None,
+        )
+        if path
+    ]
+    for _ in range(DEFERRED_CLEANUP_PER_CALL):
+        try:
+            paths.append(_DEFERRED_CLEANUP.popleft())
+        except IndexError:
+            break
+    return paths
+
+
+def _cleanup_failed(path: str, status_code: int | None) -> None:
+    logger.warning('event=soniox_batch_cleanup outcome=failed http_status=%s', status_code)
+    if path.startswith('/transcriptions/'):
+        _DEFERRED_CLEANUP.append(path)
 
 
 def request_retry_delay(error, method, path, attempt, remaining):
@@ -121,11 +153,11 @@ def resource_id(value):
     return str(UUID(value))
 
 
-def transcription_body(file_id, language):
+def transcription_body(file_id, language, *, diarize=True):
     body: dict[str, object] = {
         'model': MODEL,
         'file_id': file_id,
-        'enable_speaker_diarization': True,
+        'enable_speaker_diarization': diarize,
         'enable_language_identification': True,
     }
     hint = normalized_stt_language(language)
@@ -136,7 +168,7 @@ def transcription_body(file_id, language):
 
 
 def _bounded_unit(duration):
-    return type(duration) in (int, float) and math.isfinite(duration) and 0 < duration <= 7200
+    return type(duration) in (int, float) and math.isfinite(duration) and 0 < duration <= MAX_BOUNDED_UNIT_SECONDS
 
 
 def takeover_admitted(duration, max_seconds):
@@ -222,14 +254,28 @@ def transcribe(
     *,
     language=None,
     second_chance=False,
+    failover=False,
+    diarize=True,
+    retry_rate_limits=True,
     takeover_max_seconds=None,
+    until=None,
+    poll_seconds=2.0,
     client_factory=httpx.Client,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
-    headers = authorization(duration, second_chance=second_chance, takeover_max_seconds=takeover_max_seconds)
+    """``until`` (a ``clock()`` value) ends the call earlier than DEADLINE_SECONDS; ``poll_seconds`` paces the status reads."""
+    headers = authorization(
+        duration,
+        second_chance=second_chance,
+        failover=failover,
+        takeover_max_seconds=takeover_max_seconds,
+    )
     file_id, transcription_id, submitted = None, None, False
+    billing_resolved = False
     deadline = clock() + DEADLINE_SECONDS
+    if until is not None:
+        deadline = min(deadline, until)
     # The transport has no implicit retries; an accepted paid POST occurs once.
     with client_factory(headers=headers, timeout=20, follow_redirects=False) as client:
 
@@ -254,6 +300,8 @@ def transcribe(
                         submitted = True
                     return response.json()
                 except Exception as error:
+                    if not retry_rate_limits and isinstance(error, SonioxBatchError) and error.kind == 'rate_limited':
+                        raise
                     delay = request_retry_delay(error, method, path, attempt, deadline - clock())
                     if delay is None:
                         raise
@@ -262,39 +310,49 @@ def transcribe(
 
         try:
             file_id = resource_id(request('POST', '/files', files={'file': ('recovery.wav', audio, 'audio/wav')})['id'])
-            body = transcription_body(file_id, language)
+            body = transcription_body(file_id, language, diarize=diarize)
+            from utils.stt.allowance_watch import observe_request
+
+            observe_request('prerecorded', 'soniox', duration)
             created = request('POST', '/transcriptions', json=body)
             transcription_id = resource_id(created['id'])
             state = created
             for _ in range(60):
                 status = state['status']
                 if status == 'completed':
+                    reported_ms = state.get('audio_duration_ms')
+                    seconds = (
+                        reported_ms / 1000
+                        if type(reported_ms) is int and 0 < reported_ms <= MAX_BOUNDED_UNIT_SECONDS * 1000
+                        else duration
+                    )
+                    long_finish_metrics.observe('soniox', seconds, 'billable')
+                    billing_resolved = True
                     return transcript_words(request('GET', f'/transcriptions/{transcription_id}/transcript'), duration)
                 if status not in {'queued', 'processing'}:
+                    billing_resolved = status in {'error', 'failed'}
                     raise SonioxBatchError('error_5xx' if status == 'error' else 'invalid_response')
                 remaining = deadline - clock()
                 if remaining <= 0:
                     raise SonioxBatchError('timeout')
-                sleep(min(2, remaining))
+                sleep(min(poll_seconds, remaining))
                 state = request('GET', f'/transcriptions/{transcription_id}')
             raise SonioxBatchError('timeout')
         except Exception as error:
+            if submitted and not billing_resolved:
+                long_finish_metrics.observe('soniox', duration, 'unknown')
             # Provider bodies, audio and tokens never become exception messages.
             raise final_failure(error, submitted) from None
         finally:
             # Remove only this call's temporary vendor resources. Original Omi
             # artifacts stay in custody. Cleanup cannot authorize another POST.
-            for path in (
-                f'/transcriptions/{transcription_id}' if transcription_id else None,
-                f'/files/{file_id}' if file_id else None,
-            ):
-                if path:
-                    try:
-                        response = client.request('DELETE', BASE_URL + path, timeout=5)
-                        if response.status_code not in {200, 204, 404}:
-                            logger.warning('event=soniox_batch_cleanup outcome=failed')
-                    except Exception:
-                        logger.warning('event=soniox_batch_cleanup outcome=failed')
+            for path in _cleanup_paths(transcription_id, file_id):
+                try:
+                    response = client.request('DELETE', BASE_URL + path, timeout=5)
+                    if response.status_code not in {200, 204, 404}:
+                        _cleanup_failed(path, response.status_code)
+                except Exception:
+                    _cleanup_failed(path, None)
 
 
 async def transcribe_async(
@@ -327,12 +385,16 @@ async def transcribe_async(
             if remaining <= 0:
                 raise SonioxBatchError('timeout')
             try:
+                # Only a request that reached client.request can have left the process:
+                # a permit-wait timeout or exhausted budget never makes a paid POST.
+                request_started = False
                 try:
                     async with asyncio.timeout(remaining):
                         async with semaphore:
                             remaining = deadline - clock()
                             if remaining <= 0:
                                 raise SonioxBatchError('timeout')
+                            request_started = True
                             response = await client.request(
                                 method,
                                 BASE_URL + path,
@@ -342,7 +404,7 @@ async def transcribe_async(
                                 **kwargs,
                             )
                 except Exception:
-                    if (method, path) == ('POST', '/transcriptions'):
+                    if request_started and (method, path) == ('POST', '/transcriptions'):
                         submitted = True
                     raise
                 if not 200 <= response.status_code < 300:
@@ -364,18 +426,14 @@ async def transcribe_async(
             (await request('POST', '/files', files={'file': ('recovery.wav', audio, 'audio/wav')}))['id']
         )
         body = transcription_body(file_id, language)
-        try:
-            state = await request('POST', '/transcriptions', json=body)
-        except SonioxBatchError:
-            # request() preserves paid uncertainty on 5xx; explicit 429 refusals
-            # may retry, but accepted or uncertain paid submissions never do.
-            raise
-        except Exception:
-            submitted = True
-            raise
-        submitted = True
+        from utils.stt.allowance_watch import observe_async
+        from utils.byok import get_byok_uid
+
+        await observe_async(get_byok_uid(), 'prerecorded', 'soniox', duration)
+        # request() alone sets ``submitted``: on a 2xx, on a 5xx, or once the POST was started.
+        state = await request('POST', '/transcriptions', json=body)
         transcription_id = resource_id(state['id'])
-        for _ in range(60):
+        while True:  # Bounded by the deadline, not an iteration cap.
             if state['status'] == 'completed':
                 return transcript_words(
                     await request('GET', f'/transcriptions/{transcription_id}/transcript'),
@@ -389,22 +447,17 @@ async def transcribe_async(
                 raise SonioxBatchError('timeout')
             await sleep(min(2, remaining))
             state = await request('GET', f'/transcriptions/{transcription_id}')
-        raise SonioxBatchError('timeout')
     except Exception as error:
         raise final_failure(error, submitted) from None
     finally:
-        for path in (
-            f'/transcriptions/{transcription_id}' if transcription_id else None,
-            f'/files/{file_id}' if file_id else None,
-        ):
-            if path:
-                try:
-                    async with asyncio.timeout(5):
-                        async with semaphore:
-                            response = await client.request(
-                                'DELETE', BASE_URL + path, headers=headers, timeout=5, follow_redirects=False
-                            )
-                    if response.status_code not in {200, 204, 404}:
-                        logger.warning('event=soniox_batch_cleanup outcome=failed')
-                except Exception:
-                    logger.warning('event=soniox_batch_cleanup outcome=failed')
+        for path in _cleanup_paths(transcription_id, file_id):
+            try:
+                async with asyncio.timeout(5):
+                    async with semaphore:
+                        response = await client.request(
+                            'DELETE', BASE_URL + path, headers=headers, timeout=5, follow_redirects=False
+                        )
+                if response.status_code not in {200, 204, 404}:
+                    _cleanup_failed(path, response.status_code)
+            except Exception:
+                _cleanup_failed(path, None)

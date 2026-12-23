@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 import database.action_items_cache as action_items_cache
+import database.action_item_versions as action_item_versions
 import database.candidate_integration_outbox as integration_outbox_db
 import database.candidates as candidates_db
 from models.candidate import CandidateCreate, CandidateStatus
@@ -27,6 +28,8 @@ def _no_outbound_reminders(monkeypatch):
 
 @pytest.fixture
 def fake_db(monkeypatch):
+    ticket_redis = fakeredis.FakeRedis()
+    monkeypatch.setattr(action_item_versions, '_redis', lambda: ticket_redis)
     database = StrictFirestore()
     database.rows[('users', 'user-1', 'task_intelligence_control', 'state')] = {
         'workflow_mode': 'read',
@@ -313,6 +316,28 @@ def test_accepting_task_candidates_invalidates_cached_task_list_pages(fake_db, m
     candidates_db.resolve_task_candidate('user-1', complete.candidate_id, account_generation=3)
     assert fake_db.rows[task_path]['completed'] is True
     assert action_items_cache.read_cached_list(cached_page_key()) is None
+
+
+@pytest.mark.parametrize(
+    ('unavailable_field', 'error'),
+    [('is_locked', candidates_db.CandidateConflictError), ('deleted', candidates_db.CandidateNotFoundError)],
+)
+def test_candidate_resolution_preserves_unavailable_task(fake_db, unavailable_field, error):
+    task = {'id': 'task-1', 'description': 'Synthetic task', 'status': 'active', unavailable_field: True}
+    task_path = ('users', 'user-1', 'action_items', 'task-1')
+    fake_db.rows[task_path] = dict(task)
+    candidate = candidates_db.create_candidate(
+        'user-1',
+        task_create_proposal(proposed_action='complete', task_id='task-1', task_change={'status': 'completed'}),
+        idempotency_key='synthetic-completion',
+        account_generation=3,
+    )
+
+    with pytest.raises(error):
+        candidates_db.resolve_task_candidate('user-1', candidate.candidate_id, account_generation=3)
+
+    assert fake_db.rows[task_path] == task
+    assert candidates_db.get_candidate('user-1', candidate.candidate_id).status == CandidateStatus.pending
 
 
 def test_candidate_idempotency_key_rejects_a_different_proposal(fake_db):

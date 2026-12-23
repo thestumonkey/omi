@@ -11,12 +11,18 @@ import pytest
 
 from config import record_partial, record_seal_repair as config
 from config.record_audio import record_identity
-from database.record_pending_repair import cancel_missing
+from database.record_pending_repair import cancel_deleted, cancel_missing
 from tests.unit.test_record_seal_cluster_repair import FakeProcess, proof, settle
 from tests.unit.test_record_seal_nojob import source, PATH, JOB_PATH, SERVER, SCOPE
 from tests.unit.test_record_partial import source as partial_source, finish, pending, ROW, FLAGS, NOW
-from utils.batch_pipeline import record_seal_cluster_repair as cluster
+from utils.batch_pipeline import record_seal_cluster_repair as cluster, record_producer_proof
 from utils.batch_pipeline.record_seal_budget import SweepBudget, BudgetExhausted
+
+
+@pytest.fixture(autouse=True)
+def legacy_jobs_order(monkeypatch):
+    """Keep the original name-scan regressions; age ordering is covered in the cluster suite."""
+    monkeypatch.setenv('RECORD_SEAL_REPAIR_AGE_ORDER', 'off')
 
 
 @pytest.mark.parametrize(
@@ -220,6 +226,51 @@ def test_missing_cancel_rechecks_state(source, proof, change):
     assert source[1].rows == before
 
 
+@pytest.mark.parametrize('mode', ['apply', 'plan'])
+def test_deleted_conversation_retires_its_pending_record_once(source, proof, mode):
+    assert settle(source, proof) == 'sealed_registered'
+    source[1].rows[PATH].update(deleted=True, record_audio_closed=False)
+    before = deepcopy(source[1].rows)
+    result = settle(source, proof, mode=mode)
+    if mode == 'plan':
+        assert result == 'deleted_cancel_eligible' and source[1].rows == before
+        return
+    assert result == 'deleted_cancelled'
+    assert source[1].transactions[-1].updates == [(JOB_PATH, {'state': 'cancelled', 'merge_pending': False})]
+    assert source[1].rows[PATH] == before[PATH]  # Conversation and audio stay with erasure.
+    assert 'owner_cancelled_at' not in source[1].rows[JOB_PATH]
+    # The job left record_pending, so the next pass writes nothing.
+    after = deepcopy(source[1].rows)
+    assert settle(source, proof) == 'not_pending'
+    assert source[1].rows == after
+
+
+@pytest.mark.parametrize('change', ['restored', 'job_advances', 'identity_changes', 'row_gone'])
+def test_deleted_cancel_rechecks_state(source, proof, change):
+    assert settle(source, proof) == 'sealed_registered'
+    source[1].rows[PATH]['deleted'] = True
+    if change == 'restored':
+        source[1].rows[PATH]['deleted'] = False
+    elif change == 'job_advances':
+        source[1].rows[JOB_PATH]['state'] = 'ready'
+    elif change == 'identity_changes':
+        source[1].rows[JOB_PATH]['owner_id'] = 'other'
+    else:
+        source[1].rows.pop(PATH)
+    before = deepcopy(source[1].rows)
+    assert cancel_deleted(source[0], 'synthetic', 'capture') == 'state_changed'
+    assert source[1].rows == before
+
+
+@pytest.mark.parametrize('change', [{'private_cloud_sync_enabled': False}, {'discarded': True}])
+def test_reversible_privacy_refusals_keep_the_pending_record(source, proof, change):
+    assert settle(source, proof) == 'sealed_registered'
+    source[1].rows[PATH].update(record_audio_closed=False, **change)
+    before = deepcopy(source[1].rows)
+    assert settle(source, proof) == 'privacy_refused'
+    assert source[1].rows == before
+
+
 class JobsClient:
     def __init__(self, documents):
         self.documents, self.offset, self.cap, self.filters = documents, 0, None, []
@@ -400,7 +451,7 @@ def test_both_discovery_legs_share_worker_budget_and_checkpoint_only_attempts(so
                 [
                     SimpleNamespace(
                         reference=SimpleNamespace(path=f'users/synthetic/conversations/legacy-{i}'),
-                        to_dict=lambda: {'finished_at': stamp},
+                        to_dict=lambda: {'finished_at': stamp, 'private_cloud_sync_enabled': True},
                     )
                     for i in range(6)
                 ]
@@ -427,7 +478,7 @@ def test_both_discovery_legs_share_worker_budget_and_checkpoint_only_attempts(so
 
     monkeypatch.setattr(cluster, 'discover', bounded_discover)
     monkeypatch.setattr(_client, 'get_firestore_client', lambda: client)
-    monkeypatch.setattr(record_seal_sweeper, 'read_pusher_pod_proof', proof)
+    monkeypatch.setattr(record_seal_sweeper, 'read_producer_pod_proof', proof)
     monkeypatch.setattr(config, 'require_runtime', lambda: None)
     monkeypatch.setattr(config, 'server_flags', lambda: SERVER)
     monkeypatch.setattr(config, 'settings', lambda: (4, 240, 1500, mode))
@@ -479,7 +530,8 @@ def test_no_initial_conversation_slots_preserve_unattempted_frontier():
     stamp = datetime.fromtimestamp(100, timezone.utc)
     docs = [
         SimpleNamespace(
-            reference=SimpleNamespace(path=f'users/synthetic/conversations/{i}'), to_dict=lambda: {'finished_at': stamp}
+            reference=SimpleNamespace(path=f'users/synthetic/conversations/{i}'),
+            to_dict=lambda: {'finished_at': stamp, 'private_cloud_sync_enabled': True},
         )
         for i in range(4)
     ]
@@ -538,7 +590,7 @@ def test_jobs_switch_off_never_queries_jobs_leg(source, proof, monkeypatch):
 
     monkeypatch.setenv('RECORD_SEAL_REPAIR_JOBS', 'off')
     monkeypatch.setattr(_client, 'get_firestore_client', lambda: CursorClient())
-    monkeypatch.setattr(record_seal_sweeper, 'read_pusher_pod_proof', proof)
+    monkeypatch.setattr(record_seal_sweeper, 'read_producer_pod_proof', proof)
     monkeypatch.setattr(config, 'require_runtime', lambda: None)
     monkeypatch.setattr(config, 'server_flags', lambda: SERVER)
     monkeypatch.setattr(config, 'settings', lambda: (4, 240, 1500, 'apply'))
@@ -570,3 +622,31 @@ def test_jobs_switch_off_during_proof_prevents_aged_partial_rearm(partial_source
     )
     assert partial_source[1].rows == before
     assert row['record_audio_partial'] and not row['record_audio_closed']
+
+
+@pytest.mark.parametrize(
+    'mode,expected', [('off', 'upload_pending'), ('shadow', 'upload_pending'), ('serve', 'sealed')]
+)
+def test_lease_expired_pending_runs_existing_full_proof_exit(source, proof, monkeypatch, mode, expected):
+    assert settle(source, proof) == 'sealed_registered'
+    row = source[1].rows[PATH]
+
+    now = 10000
+    monkeypatch.setattr(record_producer_proof.time, 'time', lambda: now)
+    row.update(
+        record_audio_closed=False,
+        record_upload_sessions={
+            's': {
+                'pod': 'live',
+                'process_started_at': 100,
+                'last_signal_at': now - 7200,
+                'lease_expires_at': now - 3600,
+                'signal_source': 'frames',
+            }
+        },
+    )
+    value = {'namespace': 'prod-omi-backend', 'captured_at': now, 'resource_version': '1', 'pods': {'live': 1}}
+    monkeypatch.setenv('RECORD_TOKEN_LEASE_MODE', mode)
+    monkeypatch.setenv('RECORD_TOKEN_LEASE_MODE_SERVE_PERCENT', '100')
+    assert settle(source, lambda: value) == expected
+    assert bool(row['record_upload_sessions']) is (mode != 'serve')

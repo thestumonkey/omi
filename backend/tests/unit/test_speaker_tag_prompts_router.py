@@ -1,15 +1,19 @@
 import base64
 from datetime import datetime, timezone
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from database.legal_holds import DestructiveGateTakeover, DestructiveOperationInProgress, LegalHoldAuthorityUnavailable
 from models.speaker_tag_prompts import SpeakerTagPromptQualityOutcome, SpeakerTagPromptsResponse
 from routers import speaker_tag_prompts as router_module
+from utils.other.account_gate_app import register_account_gate_handlers
 
 
 def _client(monkeypatch):
     app = FastAPI()
+    register_account_gate_handlers(app)
     app.include_router(router_module.router)
     app.dependency_overrides[router_module.auth.get_current_user_uid] = lambda: 'u'
     for route in router_module.router.routes:
@@ -241,3 +245,20 @@ def test_answer_keeps_stale_owner_confirmation_message(monkeypatch):
     res = client.post('/v1/speaker-tag-prompts/answer', json=_answer_body())
     assert res.status_code == 409
     assert res.json()['detail'] == 'Owner question is stale; refresh the conversation'
+
+
+@pytest.mark.parametrize(
+    'error_type',
+    [DestructiveGateTakeover, DestructiveOperationInProgress, LegalHoldAuthorityUnavailable],
+)
+def test_answer_maps_destructive_gate_to_account_gate_busy(monkeypatch, error_type):
+    """Answering a card applies a manual assignment through the account fence."""
+
+    def gate_busy(*args, **kwargs):
+        raise error_type('external data write blocked by destructive operation')
+
+    monkeypatch.setattr(router_module.service, 'apply_answer', gate_busy)
+    response = _client(monkeypatch).post('/v1/speaker-tag-prompts/answer', json=_answer_body())
+    assert response.status_code == 503
+    assert response.json() == {'detail': 'account_gate_busy'}
+    assert response.headers['Retry-After'] == '2'

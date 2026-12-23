@@ -13,6 +13,7 @@ interface UseSearchConversationsReturn {
   search: (query: string) => Promise<void>;
   loadMore: () => Promise<void>;
   clear: () => void;
+  replaceConversation: (conversation: Conversation) => void;
 }
 
 export function useSearchConversations(): UseSearchConversationsReturn {
@@ -22,21 +23,22 @@ export function useSearchConversations(): UseSearchConversationsReturn {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(0);
   const currentQueryRef = useRef<string>('');
+  const requestId = useRef(0);
 
   const search = useCallback(async (query: string) => {
-    // Don't search if query is empty
+    const id = ++requestId.current;
+    setError(null);
     if (!query.trim()) {
       setResults([]);
       setCurrentPage(1);
       setTotalPages(0);
+      setLoading(false);
       currentQueryRef.current = '';
       return;
     }
 
-    currentQueryRef.current = query;
+    currentQueryRef.current = '';
     setLoading(true);
-    setError(null);
-
     try {
       const response = await searchConversationsApi({
         query,
@@ -44,14 +46,17 @@ export function useSearchConversations(): UseSearchConversationsReturn {
         perPage: 20,
       });
 
+      if (id !== requestId.current) return;
+      currentQueryRef.current = query;
       setResults(response.items);
       setCurrentPage(response.current_page);
       setTotalPages(response.total_pages);
     } catch (err) {
+      if (id !== requestId.current) return;
       setError(err instanceof Error ? err.message : 'Search failed');
       console.error('Search error:', err);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, []);
 
@@ -63,6 +68,7 @@ export function useSearchConversations(): UseSearchConversationsReturn {
     setLoading(true);
     setError(null);
 
+    const id = ++requestId.current;
     try {
       const response = await searchConversationsApi({
         query: currentQueryRef.current,
@@ -70,23 +76,33 @@ export function useSearchConversations(): UseSearchConversationsReturn {
         perPage: 20,
       });
 
+      if (id !== requestId.current) return;
       setResults((prev) => [...prev, ...response.items]);
       setCurrentPage(response.current_page);
       setTotalPages(response.total_pages);
     } catch (err) {
+      if (id !== requestId.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load more results');
       console.error('Load more error:', err);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [loading, currentPage, totalPages]);
 
   const clear = useCallback(() => {
+    requestId.current += 1;
+    setLoading(false);
     setResults([]);
     setCurrentPage(1);
     setTotalPages(0);
     setError(null);
     currentQueryRef.current = '';
+  }, []);
+
+  const replaceConversation = useCallback((updated: Conversation) => {
+    requestId.current += 1;
+    setLoading(false);
+    setResults((rows) => rows.map((row) => (row.id === updated.id ? updated : row)));
   }, []);
 
   return {
@@ -98,5 +114,6 @@ export function useSearchConversations(): UseSearchConversationsReturn {
     search,
     loadMore,
     clear,
+    replaceConversation,
   };
 }

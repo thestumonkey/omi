@@ -14,6 +14,40 @@ from tests.unit.test_soniox_batch import FILE, TRANSCRIPTION, TRANSCRIPT
 def configured(monkeypatch):
     monkeypatch.setenv('SONIOX_API_KEY', 'synthetic-only-key')
     monkeypatch.setenv('BATCH_PIPELINE_INDEPENDENT_LANGUAGE_RECOVERY_ENABLED', 'true')
+    module._DEFERRED_CLEANUP.clear()
+    yield
+    module._DEFERRED_CLEANUP.clear()
+
+
+@pytest.mark.asyncio
+async def test_transcription_still_processing_at_deadline_is_deleted_by_a_later_call():
+    now, calls, processing = [0.0], [], [True]
+
+    async def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == 'DELETE':
+            if request.url.path.startswith('/v1/transcriptions/') and processing[0]:
+                return httpx.Response(409)
+            return httpx.Response(204)
+        if request.url.path == '/v1/files':
+            return httpx.Response(201, json={'id': FILE})
+        status = 'processing' if processing[0] else 'completed'
+        if request.url.path.endswith('/transcript'):
+            return httpx.Response(200, json=TRANSCRIPT)
+        return httpx.Response(201 if request.method == 'POST' else 200, json={'id': TRANSCRIPTION, 'status': status})
+
+    async def sleep(seconds):
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(module.SonioxBatchError):
+            await module.transcribe_async(b'synthetic', 5, client=client, clock=lambda: now[0], sleep=sleep)
+        assert list(module._DEFERRED_CLEANUP) == [f'/transcriptions/{TRANSCRIPTION}']
+        processing[0], calls[:] = False, []
+        await module.transcribe_async(b'synthetic', 5, client=client, clock=lambda: now[0], sleep=sleep)
+    assert calls.count(('DELETE', f'/v1/transcriptions/{TRANSCRIPTION}')) == 2
+    assert not module._DEFERRED_CLEANUP
 
 
 @pytest.mark.asyncio
@@ -155,3 +189,85 @@ async def test_async_http_error_retries_are_bounded_and_never_become_empty(stage
     )
     assert sum(method == 'POST' and path == '/v1/files' for method, path in calls) == (3 if stage == 'upload' else 1)
     assert 'PRIVATE_SENTINEL' not in caplog.text
+
+
+class _BlocksSecondPermit:
+    """Opens for the upload and cleanup, never for the paid POST /transcriptions."""
+
+    def __init__(self):
+        self.entries = 0
+
+    async def __aenter__(self):
+        self.entries += 1
+        if self.entries == 2:
+            await asyncio.Event().wait()
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+def _upload_only_handler(calls):
+    async def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == 'DELETE':
+            return httpx.Response(204)
+        if request.url.path == '/v1/files':
+            return httpx.Response(201, json={'id': FILE})
+        raise AssertionError('the paid POST must not leave the process')
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_permit_wait_timeout_before_paid_post_is_not_submitted(monkeypatch):
+    monkeypatch.setattr(module, 'DEADLINE_SECONDS', 0.5)
+    calls = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_upload_only_handler(calls))) as client:
+        with pytest.raises(module.SonioxBatchError) as error:
+            await module.transcribe_async(b'synthetic', 5, client=client, semaphore=_BlocksSecondPermit())
+    assert error.value.kind == 'timeout' and error.value.submitted is False
+    assert ('POST', '/v1/transcriptions') not in calls
+    assert ('DELETE', f'/v1/files/{FILE}') in calls
+
+
+@pytest.mark.asyncio
+async def test_allowance_observation_failure_before_paid_post_is_not_submitted(monkeypatch):
+    from utils.stt import allowance_watch
+
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError('synthetic observation failure')
+
+    monkeypatch.setattr(allowance_watch, 'observe_async', fail)
+    calls = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_upload_only_handler(calls))) as client:
+        with pytest.raises(module.SonioxBatchError) as error:
+            await module.transcribe_async(b'synthetic', 5, client=client)
+    assert error.value.submitted is False
+    assert ('POST', '/v1/transcriptions') not in calls
+    assert ('DELETE', f'/v1/files/{FILE}') in calls
+
+
+@pytest.mark.asyncio
+async def test_polling_continues_past_sixty_reads_until_the_deadline():
+    now, polls = [0.0], [0]
+
+    async def handler(request):
+        if request.method == 'DELETE':
+            return httpx.Response(204)
+        if request.url.path == '/v1/files':
+            return httpx.Response(201, json={'id': FILE})
+        if request.method == 'POST':
+            return httpx.Response(201, json={'id': TRANSCRIPTION, 'status': 'queued'})
+        if request.url.path.endswith('/transcript'):
+            return httpx.Response(200, json=TRANSCRIPT)
+        polls[0] += 1
+        return httpx.Response(200, json={'status': 'completed' if polls[0] > 70 else 'processing'})
+
+    async def sleep(_seconds):
+        now[0] += 0.5  # A provider answering early: 71 polls stay well inside the deadline.
+        await asyncio.sleep(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        words, _ = await module.transcribe_async(b'synthetic', 5, client=client, clock=lambda: now[0], sleep=sleep)
+    assert [word['text'] for word in words] == ['Synthetic', 'fixture.']
+    assert polls[0] == 71 and now[0] < module.DEADLINE_SECONDS

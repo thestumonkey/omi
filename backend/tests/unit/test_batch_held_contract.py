@@ -9,6 +9,7 @@ import ast
 import re
 from pathlib import Path
 
+from tests.support.lifecycle_ast import phase_metric_gauge_names
 from tests.support.lifecycle_state_table import STATES
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -24,8 +25,16 @@ def held_section():
 
 def test_state_inventory_is_documented():
     # Match table keys, not incidental prose; grouping/reflow of cells is fine.
-    machines = {'batch', 'batch_projection', 'finalization', 'record_audio', 'record_audio_orphan', 'conversation'}
-    documented = set(re.findall(r'^\| `([a-z_]+:[a-z_]+)` \|', held_section(), re.MULTILINE))
+    machines = {
+        'batch',
+        'batch_projection',
+        'finalization',
+        'record_audio',
+        'record_audio_orphan',
+        'record_token',
+        'conversation',
+    }
+    documented = set(re.findall(r'^\| `([a-z_]+:[a-z_]+)`(?: \(computed\))? \|', held_section(), re.MULTILINE))
     expected = {row.key for row in STATES if row.machine in machines}
     assert documented == expected, f'Undocumented: {expected - documented}; stale: {documented - expected}'
 
@@ -40,6 +49,7 @@ def test_documented_flags_exist_in_runtime_and_registry():
         'config/batch_pipeline.py',
         'database/conversations.py',
         'config/policy/kill_switches.py',
+        'config/refactor_modes.py',  # new refactor switches are declared here (BATCH_INPUT_EXPIRING_ENABLED)
         'config/batch_pipeline_vendor_failover.py',
         'config/listen_finalization.py',
         'config/record_seal_rules.py',
@@ -61,6 +71,7 @@ def test_documented_flags_exist_in_runtime_and_registry():
 def test_documented_metrics_exist_and_expiry_alert_uses_them():
     metrics = set(re.findall(r'`((?:omi_|listen_)[a-z0-9_]+)`', held_section()))
     paths = [
+        'database/record_token_lease_metrics.py',
         'utils/metrics.py',
         'utils/batch_pipeline/metrics.py',
         'utils/batch_pipeline/vendor_route_contracts.py',
@@ -74,35 +85,8 @@ def test_documented_metrics_exist_and_expiry_alert_uses_them():
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
-    # PhaseMetrics builds names from a literal prefix and Gauge suffix. Derive
-    # both sides from source so a spelling change cannot pass on a doc mention.
-    factory = ast.parse((BACKEND / 'utils/lifecycle_metrics.py').read_text())
-    suffixes = {
-        node.args[0].right.value
-        for node in ast.walk(factory)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == 'Gauge'
-        and node.args
-        and isinstance(node.args[0], ast.BinOp)
-        and isinstance(node.args[0].op, ast.Add)
-        and isinstance(node.args[0].left, ast.Name)
-        and node.args[0].left.id == 'prefix'
-        and isinstance(node.args[0].right, ast.Constant)
-        and isinstance(node.args[0].right.value, str)
-    }
-    declared.update(
-        node.args[0].value + suffix
-        for tree in trees
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == 'PhaseMetrics'
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-        for suffix in suffixes
-    )
+    for tree in trees:
+        declared.update(phase_metric_gauge_names(tree))
     assert metrics <= declared, f'Metrics absent from runtime source: {metrics - declared}'
     expiry = {
         'omi_batch_held_expired_total',

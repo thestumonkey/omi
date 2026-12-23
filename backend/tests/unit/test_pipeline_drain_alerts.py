@@ -7,12 +7,16 @@ import re
 
 import pytest
 
+from tests.unit.test_timeliness_metrics_are_scraped import FRESH_NEWEST
+
 BACKEND = Path(__file__).resolve().parents[2]
 MONITORING = BACKEND / 'charts/monitoring'
 spec = importlib.util.spec_from_file_location('pipeline_alert_backtest', BACKEND / 'scripts/alert_backtest.py')
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 RULES = {r['uid']: r for r in json.loads((MONITORING / 'alerts/pipeline-drain.json').read_text())}
+# Paused in source while the projection pump is off; its admission hold names when it returns (SCA-7910).
+RETIRED = {'omi-pipeline-projection-drain-stall'}
 
 
 def test_sources_match_inventory_and_are_routed_resolving_warnings():
@@ -31,11 +35,22 @@ def test_sources_match_inventory_and_are_routed_resolving_warnings():
         assert rule['keep_firing_for'] == '0s'
         assert rule['missingSeriesEvalsToResolve'] == 2
         assert rule['noDataState'] == 'OK'
-        assert not rule['isPaused']
+        assert rule['isPaused'] is (uid in RETIRED)
+        if uid in RETIRED:
+            assert uid in inventory['admission_holds'] and 'retired' in rule['annotations']
         assert uid not in gate
         assert (BACKEND.parent / rule['annotations']['runbook']).is_file()
         assert rule['annotations']['verification']
-        assert rule['annotations']['review_by'] == '2026-11-07'
+        if uid == 'omi-oldest-age-gauge-flat-1h':
+            # Sampler health is agent-tier.
+            assert rule['labels']['tier'] == 'agent'
+            assert rule['labels']['audience'] == 'agent'
+            assert rule['notification_settings']['mute_time_intervals'] == ['omi-tier-silent']
+        elif uid in {'omi-pipeline-projection-drain-stall', 'omi-pipeline-held-row-age'}:
+            assert rule['annotations']['review_by'] == rule['annotations']['page_review_by'] == '2026-12-08'
+            assert 'see page_disposition and page_review_by.' in rule['annotations']['safe_next_action']
+        else:
+            assert rule['annotations']['review_by'] == '2026-11-07'
         for q in rule['data']:
             if q['datasourceUid'] == 'gmp-cloud-run':
                 assert 'offset 10m' in q['model']['expr']
@@ -82,7 +97,7 @@ def test_held_legs_are_independent_and_use_fresh_uncapped_source():
     expr = rule['data'][0]['model']['expr']
     assert 'omi_batch_held_oldest_age_seconds' in expr
     assert 'record_pending_new_oldest' not in expr
-    assert 'and ignoring(leg) (time() - omi_batch_timeliness_observed_at_seconds < 900)' in expr
+    assert f'and ignoring(leg) {FRESH_NEWEST}' in expr
     values = {
         (("leg", 'quarantine_held'),): [300000],
         (("leg", 'assignment_held'),): [60],
@@ -99,7 +114,7 @@ def test_drain_uses_sum_for_rows_and_count_for_weighted_turn_share():
     assert 'owner_drain_advanced_sum' in nodes['B']['expr']
     assert 'rate(' in nodes['A']['expr'] and '[5m]' in nodes['B']['expr']
     assert 'or vector(0)' in nodes['B']['expr']
-    assert 'timeliness_observed_at_seconds < 900' in nodes['C']['expr']
+    assert f'and ignoring(leg) {FRESH_NEWEST}' in nodes['C']['expr']
     assert rule['data'][0]['datasourceUid'] == 'gmp-cloud-run'
     assert rule['data'][2]['datasourceUid'] == 'prometheus'
 
@@ -107,24 +122,33 @@ def test_drain_uses_sum_for_rows_and_count_for_weighted_turn_share():
 def test_log_metric_source_scopes_and_real_turn_extraction():
     metrics = {m['name']: m for m in json.loads((MONITORING / 'batch-projection/log-metrics.json').read_text())}
     inventory = json.loads((MONITORING / 'metric-inventory.prod.json').read_text())
-    declared = inventory['datasource_metrics']['gmp-cloud-run']['declared_metrics']
+    declared = {
+        name
+        for name in inventory['datasource_metrics']['gmp-cloud-run']['declared_metrics']
+        if name.startswith('logging_googleapis_com:user_')
+    }
+    start_failures = json.loads((MONITORING / 'cloud-run-start-failures.log-metric.json').read_text())
     expected = {
         'logging_googleapis_com:user_' + m['name'] + suffix
-        for m in metrics.values()
+        for m in [*metrics.values(), start_failures]
         for suffix in (['_sum', '_count'] if m['metricDescriptor']['valueType'] == 'DISTRIBUTION' else [''])
     }
-    assert set(declared) == expected
+    assert declared == expected
     upload = metrics['omi_pipeline_upload_admission_503']['filter']
     for token in (
         'resource.type="cloud_run_revision"',
         'resource.labels.project_id="based-hardware"',
         'resource.labels.service_name="backend-sync"',
         'httpRequest.status=503',
-        'httpRequest.responseSize=266',
         'httpRequest.requestMethod="POST"',
         'run.googleapis.com%2Frequests',
     ):
         assert token in upload
+    # A responseSize byte class rotted: the record-wait body moved from 266 to
+    # 271 bytes and the alert read zero while 80% of the service answered 503.
+    # The request log is not sampled, so route plus status is the whole predicate.
+    assert 'responseSize' not in upload
+    assert metrics['omi_pipeline_upload_admission_503']['description'].find('266 B no longer occurs') > 0
     route = re.search(r'httpRequest.requestUrl=~"([^"]+)"', upload).group(1)
     for path in ('/v2/sync-local-files', '/v2/sync-local-files/', '/v2/sync-local-files?device=x'):
         assert re.search(route, 'https://example.test' + path)
@@ -148,3 +172,15 @@ def test_log_metric_source_scopes_and_real_turn_extraction():
         assert int(re.search(pattern, line).group(1)) == rows
     assert 'outcome=turn ' in advanced['filter']
     assert 'stop=claim_busy([[:space:]]|$)' in metrics['omi_pipeline_owner_drain_claim_busy']['filter']
+
+
+def test_owner_drain_metrics_cover_serving_with_identical_service_scope():
+    metrics = {m['name']: m for m in json.loads((MONITORING / 'batch-projection/log-metrics.json').read_text())}
+    expected_services = {'backend-sync', 'backend-sync-backfill', 'backend-integration'}
+    for name in ('omi_pipeline_owner_drain_advanced', 'omi_pipeline_owner_drain_claim_busy'):
+        metric_filter = metrics[name]['filter']
+        assert 'resource.type="cloud_run_revision"' in metric_filter
+        assert 'resource.labels.project_id="based-hardware"' in metric_filter
+        services = re.search(r'resource.labels.service_name=\(([^)]+)\)', metric_filter).group(1)
+        assert set(re.findall(r'"([^"]+)"', services)) == expected_services
+        assert 'textPayload:"event=batch_projection action=owner_drain outcome=turn "' in metric_filter

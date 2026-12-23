@@ -1,7 +1,17 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:omi/services/live_preview/live_preview_controller.dart';
 import 'package:omi/services/live_preview/live_preview_engine.dart';
+import 'package:omi/services/live_preview/live_preview_telemetry.dart';
+
+LivePreviewController fakeLocalPreview() => LivePreviewController(
+      engine: FakeLivePreviewEngine(),
+      telemetry: LivePreviewTelemetry(emit: (_) {}),
+      platform: LivePreviewPlatform.ios,
+      osMajor: 26,
+      decodeOpus: (opus) => Int16List(opus.length * 4),
+    );
 
 /// Scripted on-device preview engine: no platform channel, no audio leaves.
 class FakeLivePreviewEngine implements LivePreviewEngine {
@@ -21,8 +31,10 @@ class FakeLivePreviewEngine implements LivePreviewEngine {
   @override
   Stream<LivePreviewResult> get results => _results.stream;
 
-  void emit(String id, String text, bool isFinal, {DateTime? startedAt, DateTime? endedAt}) => _results
-      .add(LivePreviewResult(segmentId: id, text: text, isFinal: isFinal, startedAt: startedAt, endedAt: endedAt));
+  void emit(String id, String text, bool isFinal,
+          {DateTime? startedAt, DateTime? endedAt, List<LivePreviewSpan> spans = const []}) =>
+      _results.add(LivePreviewResult(
+          segmentId: id, text: text, isFinal: isFinal, startedAt: startedAt, endedAt: endedAt, spans: spans));
 
   /// The running engine dies (what the native side reports as `failure`).
   void fail(LivePreviewEngineKind engine) => _results.addError(LivePreviewRuntimeFailure(engine));

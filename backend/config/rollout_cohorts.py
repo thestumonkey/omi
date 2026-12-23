@@ -12,21 +12,30 @@ class RolloutCohortUnavailable(RuntimeError):
     """Membership is unknown, rather than an authoritative negative grant."""
 
 
+# Owners returned to legacy v3 intake at any stage (SCA-2918). Unknown membership raises
+# RolloutCohortUnavailable at runtime; config.conversations_v3 then admits and records the fallback.
+V3_HOLDOUT_COHORT = 'conversations-v3-holdout'
+
 # Literal env reads keep the migration fallbacks visible to the flag registry.
 COHORT_ENVS = {
+    'conversations-v3': lambda: os.getenv('CONVERSATIONS_V3_UID_ALLOWLIST', ''),
+    # Conversations v3 holdout (V3_HOLDOUT_COHORT): runtime membership only, no env fallback.
+    'conversations-v3-holdout': lambda: '',
+    'v3-recording-rotation': lambda: '',
+    # Manual-finish first transcript (SCA-3024): runtime membership only, no env fallback.
+    'v3-fast-finish': lambda: '',
     'batch-pipeline-shadow': lambda: '',
     # The composition root injects scoped policy env readers with the runtime.
     'batch-pipeline': lambda: '',
     'batch-pipeline-recovery': lambda: '',
-    'first-summary': lambda: os.getenv('FIRST_SUMMARY_UID_ALLOWLIST', ''),
-    'audio-archive': lambda: os.getenv('AUDIO_ARCHIVE_UID_ALLOWLIST', ''),
+    'audio-archive': lambda: '',
     'dream-agent': lambda: os.getenv('DREAM_AGENT_UID_ALLOWLIST', ''),
     'speaker-grouping-shadow': lambda: os.getenv('SPEAKER_GROUPING_SHADOW_UID_ALLOWLIST', ''),
     'stt-live-demand': lambda: os.getenv('STT_LIVE_DEMAND_UID_ALLOWLIST', ''),
     'sync-lineage-resolve': lambda: os.getenv('SYNC_LINEAGE_RESOLVE_UID_ALLOWLIST', ''),
     'transcription-final-pass': lambda: os.getenv('TRANSCRIPTION_FINAL_PASS_UID_ALLOWLIST', ''),
-    'transcription-shadow': lambda: os.getenv('TRANSCRIPTION_SHADOW_UID_ALLOWLIST', ''),
-    'mobile-standard-batch': lambda: os.getenv('MOBILE_STANDARD_BATCH_UIDS', ''),
+    'android-play-billing': lambda: '',
+    'prepaid-code-redeem': lambda: '',
     'messaging-telegram': lambda: os.getenv('OMI_MESSAGING_CHANNELS_UIDS', ''),
     'messaging-imessage': lambda: os.getenv('OMI_MESSAGING_CHANNELS_UIDS', ''),
 }
@@ -59,6 +68,7 @@ _load_resolver: Callable[[str], Any] | None = None
 _warm_resolver: Callable[[str], Any] | None = None
 _percent_resolver: Callable[[str, float], float] | None = None
 _legacy_sync_resolver: Callable[[str | None], str] | None = None
+_go_intake_resolver: Callable[[], bool] | None = None
 
 
 def configured() -> bool:
@@ -87,6 +97,9 @@ def in_rollout_cohort(uid: str, name: str, *, legacy_members=None, legacy_all=Fa
     if _membership_resolver is None:
         if name == 'dream-agent':
             raise RolloutCohortUnavailable('dream cohort resolver is unbound')
+        if name == V3_HOLDOUT_COHORT:
+            # Unknown holdout membership admits as a counted fallback (v3_intake_held_out), never a plain miss.
+            raise RolloutCohortUnavailable('conversations v3 holdout cohort resolver is unbound')
         return False
     return _membership_resolver(uid, name, legacy_members=legacy_members, legacy_all=legacy_all)
 
@@ -111,10 +124,19 @@ async def warm_rollout_cohorts(uid: str) -> None:
         await _warm_resolver(uid)
 
 
-def configure_runtime_percent(percent: Callable[[str, float], float], legacy_sync: Callable[[str | None], str]) -> None:
+def configure_runtime_percent(
+    percent: Callable[[str, float], float],
+    legacy_sync: Callable[[str | None], str],
+    go_intake: Callable[[], bool] | None = None,
+) -> None:
     """Bind the runtime `_ramp` reader (utils.rollout.runtime_percent); unbound processes keep env values."""
-    global _percent_resolver, _legacy_sync_resolver
-    _percent_resolver, _legacy_sync_resolver = percent, legacy_sync
+    global _percent_resolver, _legacy_sync_resolver, _go_intake_resolver
+    _percent_resolver, _legacy_sync_resolver, _go_intake_resolver = percent, legacy_sync, go_intake
+
+
+def go_intake_open() -> bool:
+    """The operator's Go intake control. Unbound, unreadable or absent means paused."""
+    return _go_intake_resolver is not None and _go_intake_resolver() is True
 
 
 def runtime_percent(name: str, *, env_default: float) -> float:

@@ -69,6 +69,10 @@ class _ListingQuery:
     def start_after(self, snapshot: _ListingDoc) -> '_ListingQuery':
         return self._copy(start_after_id=snapshot.id)
 
+    def select(self, _field_paths: Any) -> '_ListingQuery':
+        # A field projection only narrows what Firestore returns; full rows answer the same predicates.
+        return self._copy()
+
     def count(self) -> SimpleNamespace:
         n = len(self._matching())
         return SimpleNamespace(get=lambda: [[SimpleNamespace(value=n)]])
@@ -332,6 +336,7 @@ def test_detail_redirect_follows_only_live_survivor(monkeypatch: pytest.MonkeyPa
         '_hydrate_sync_conversation_snapshot',
         lambda uid, row, **_: _rows_from_store(store).get(row['id']) if uid == 'u' else None,
     )
+    monkeypatch.setattr(routes.conversation_tombstones, 'is_deleted', lambda uid, cid: False)
     result = routes._get_valid_conversation_by_id('u', donor_id, follow_sync_bridge=True)
     assert result['id'] == survivor_id
     assert conversations_db.resolve_sync_conversation_redirect('other', donor_id) is None

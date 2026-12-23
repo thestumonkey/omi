@@ -115,9 +115,75 @@ class WorkflowContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIn(
-            "release eligibility must declare the automatic push trigger and workflow_dispatch",
+            "release eligibility must declare the push, pull_request and merge_group triggers and workflow_dispatch",
             CHECKER.validate(root),
         )
+
+    def test_missing_merge_group_is_rejected(self) -> None:
+        root = self.fixture_root()
+        workflow = root / ".github/workflows/release-eligibility.yml"
+        workflow.write_text(
+            workflow.read_text(encoding="utf-8").replace("  merge_group:\n    types: [checks_requested]\n", "", 1),
+            encoding="utf-8",
+        )
+        errors = CHECKER.validate(root)
+        self.assertIn(
+            "release eligibility must declare the push, pull_request and merge_group triggers and workflow_dispatch", errors
+        )
+        self.assertIn("release eligibility must run on every merge group checks_requested event", errors)
+
+    def test_merge_group_range_covers_every_entry_ahead(self) -> None:
+        root = self.fixture_root()
+        workflow = root / ".github/workflows/release-eligibility.yml"
+        workflow.write_text(
+            workflow.read_text(encoding="utf-8").replace(
+                'echo "before=$group_base"', 'echo "before=${{ github.event.merge_group.base_sha }}"', 1
+            ),
+            encoding="utf-8",
+        )
+        errors = CHECKER.validate(root)
+        self.assertIn("release eligibility must not start the merge group range at the previous queue entry", errors)
+        self.assertIn("release eligibility must check the whole merge group", errors)
+
+    def test_filter_after_a_comment_is_still_rejected(self) -> None:
+        root = self.fixture_root()
+        workflow = root / ".github/workflows/release-eligibility.yml"
+        workflow.write_text(
+            workflow.read_text(encoding="utf-8").replace(
+                "  pull_request:\n", "  pull_request:\n  # note\n    branches: [main]\n", 1
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn("release eligibility must report on every pull request without filters", CHECKER.validate(root))
+
+    def test_pull_request_trigger_is_required_and_unfiltered(self) -> None:
+        root = self.fixture_root()
+        workflow = root / ".github/workflows/release-eligibility.yml"
+        original = workflow.read_text(encoding="utf-8")
+        workflow.write_text(original.replace("  pull_request:\n", "", 1), encoding="utf-8")
+        errors = CHECKER.validate(root)
+        self.assertIn(
+            "release eligibility must declare the push, pull_request and merge_group triggers and workflow_dispatch", errors
+        )
+        self.assertIn("release eligibility must report on every pull request without filters", errors)
+        workflow.write_text(
+            original.replace("  pull_request:\n", "  pull_request:\n    paths: ['backend/**']\n", 1), encoding="utf-8"
+        )
+        self.assertIn("release eligibility must report on every pull request without filters", CHECKER.validate(root))
+
+    def test_result_job_must_skip_pull_requests(self) -> None:
+        root = self.fixture_root()
+        workflow = root / ".github/workflows/release-eligibility.yml"
+        original = workflow.read_text(encoding="utf-8")
+        for replacement in ("", "    if: github.event_name == 'merge_group'\n"):
+            with self.subTest(replacement=replacement):
+                workflow.write_text(
+                    original.replace("    if: github.event_name != 'pull_request'\n", replacement, 1), encoding="utf-8"
+                )
+                self.assertIn(
+                    "release eligibility result job may only skip pull requests and must not be otherwise skipped or tolerated",
+                    CHECKER.validate(root),
+                )
 
     def test_quoted_extra_trigger_is_rejected(self) -> None:
         root = self.fixture_root()
@@ -127,7 +193,7 @@ class WorkflowContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIn(
-            "release eligibility must declare the automatic push trigger and workflow_dispatch",
+            "release eligibility must declare the push, pull_request and merge_group triggers and workflow_dispatch",
             CHECKER.validate(root),
         )
 
@@ -136,12 +202,12 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = root / ".github/workflows/release-eligibility.yml"
         workflow.write_text(
             workflow.read_text(encoding="utf-8").replace(
-                "    runs-on: ubuntu-latest", "    if: github.ref == 'refs/heads/main'\n    runs-on: ubuntu-latest"
+                "    if: github.event_name != 'pull_request'", "    if: github.ref == 'refs/heads/main'", 1
             ),
             encoding="utf-8",
         )
         self.assertIn(
-            "release eligibility result job must not be conditionally skipped or tolerated", CHECKER.validate(root)
+            "release eligibility result job may only skip pull requests and must not be otherwise skipped or tolerated", CHECKER.validate(root)
         )
 
     def test_result_job_continue_on_error_is_rejected(self) -> None:
@@ -154,7 +220,7 @@ class WorkflowContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIn(
-            "release eligibility result job must not be conditionally skipped or tolerated", CHECKER.validate(root)
+            "release eligibility result job may only skip pull requests and must not be otherwise skipped or tolerated", CHECKER.validate(root)
         )
 
     def test_action_invocation_cannot_be_skipped_or_tolerated(self) -> None:
@@ -206,13 +272,13 @@ class WorkflowContractTests(unittest.TestCase):
         cases = (
             (
                 "missing setup",
-                "    - name: Set up uv for canonical checks\n      uses: astral-sh/setup-uv@ecd24dd710f2fb0dca1693a67af11fc4a5c5ec84\n      with:\n        # Exact version resolves locally; an unset version means \"latest\",\n        # which fetches the astral-sh/versions manifest and has hard-failed\n        # CI on that network call. Matches backend/Dockerfile UV_VERSION.\n        version: \"0.11.13\"\n        enable-cache: true\n        cache-dependency-glob: backend/openapi-requirements.txt\n\n",
+                "    - name: Set up uv for canonical checks\n      uses: astral-sh/setup-uv@6ee6290f1cbc4156c0bdd66691b2c144ef8df19a\n      with:\n        # v7.4 resolves an exact version offline; 7.5 and later fetch the\n        # astral-sh/versions manifest on every install and hard-fail CI when\n        # that single request blips. Matches backend/Dockerfile UV_VERSION.\n        version: \"0.11.13\"\n        enable-cache: true\n        cache-dependency-glob: backend/openapi-requirements.txt\n\n",
                 "",
                 "release eligibility is missing its uv setup step",
             ),
             (
                 "unpinned-or-wrong setup",
-                "uses: astral-sh/setup-uv@ecd24dd710f2fb0dca1693a67af11fc4a5c5ec84",
+                "uses: astral-sh/setup-uv@6ee6290f1cbc4156c0bdd66691b2c144ef8df19a",
                 "uses: astral-sh/setup-uv@v7",
                 "release eligibility uv setup step must use the pinned setup action",
             ),
@@ -230,7 +296,7 @@ class WorkflowContractTests(unittest.TestCase):
             ),
             (
                 "setup after preflight",
-                "    - name: Set up uv for canonical checks\n      uses: astral-sh/setup-uv@ecd24dd710f2fb0dca1693a67af11fc4a5c5ec84\n      with:\n        # Exact version resolves locally; an unset version means \"latest\",\n        # which fetches the astral-sh/versions manifest and has hard-failed\n        # CI on that network call. Matches backend/Dockerfile UV_VERSION.\n        version: \"0.11.13\"\n        enable-cache: true\n        cache-dependency-glob: backend/openapi-requirements.txt\n\n",
+                "    - name: Set up uv for canonical checks\n      uses: astral-sh/setup-uv@6ee6290f1cbc4156c0bdd66691b2c144ef8df19a\n      with:\n        # v7.4 resolves an exact version offline; 7.5 and later fetch the\n        # astral-sh/versions manifest on every install and hard-fail CI when\n        # that single request blips. Matches backend/Dockerfile UV_VERSION.\n        version: \"0.11.13\"\n        enable-cache: true\n        cache-dependency-glob: backend/openapi-requirements.txt\n\n",
                 "",
                 "release eligibility must set up uv before the canonical preflight",
             ),
@@ -287,6 +353,51 @@ class WorkflowContractTests(unittest.TestCase):
         text = text.replace(setup, "", 1) + setup
         action.write_text(text, encoding="utf-8")
         self.assertIn("release eligibility must set up Bun before the canonical preflight", CHECKER.validate(root))
+
+    def test_node_setup_is_required_pinned_and_before_canonical_preflight(self) -> None:
+        setup = (
+            "    - name: Set up Node for canonical checks\n"
+            "      uses: actions/setup-node@v7\n"
+            "      with:\n"
+            "        node-version: '22.22.0'\n\n"
+        )
+        cases = (
+            ("missing", setup, "", "release eligibility is missing its Node setup step"),
+            (
+                "unpinned action",
+                "uses: actions/setup-node@v7",
+                "uses: actions/setup-node@v6",
+                "release eligibility Node setup step must use the pinned setup action",
+            ),
+            (
+                "wrong runtime",
+                "node-version: '22.22.0'",
+                "node-version: '24.22.3'",
+                "release eligibility Node setup must pin Node 22.22.0 (ICU 77.1)",
+            ),
+            (
+                "conditional",
+                "    - name: Set up Node for canonical checks\n      uses:",
+                "    - name: Set up Node for canonical checks\n      if: github.ref == 'refs/heads/main'\n      uses:",
+                "release eligibility Node setup step must not be conditionally skipped or tolerated",
+            ),
+        )
+        for name, old, new, expected in cases:
+            with self.subTest(name=name):
+                root = self.fixture_root()
+                action = root / ".github/actions/release-eligibility/action.yml"
+                text = action.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                action.write_text(text.replace(old, new, 1), encoding="utf-8")
+                self.assertIn(expected, CHECKER.validate(root))
+
+        root = self.fixture_root()
+        action = root / ".github/actions/release-eligibility/action.yml"
+        text = action.read_text(encoding="utf-8")
+        self.assertIn(setup, text)
+        text = text.replace(setup, "", 1) + setup
+        action.write_text(text, encoding="utf-8")
+        self.assertIn("release eligibility must set up Node before the canonical preflight", CHECKER.validate(root))
 
     def test_critical_action_steps_cannot_be_skipped_or_fail_open(self) -> None:
         cases = (

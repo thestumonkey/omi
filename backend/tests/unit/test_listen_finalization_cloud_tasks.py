@@ -13,10 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from database import conversation_finalization_jobs as jobs_db
+from database.batch_pipeline_privacy import BatchPrivacyBlocked
 from database.firestore_transaction_retry import FirestoreContentionExhausted
 from models.conversation_enums import ConversationStatus
 from utils.conversations.processing_trigger import ProcessingTrigger
@@ -525,6 +526,99 @@ def test_finalization_status_distinguishes_success_from_fenced_completion(monkey
     assert status['fanout_status'] == 'fenced'
 
 
+def test_go_finalization_status_uses_workerd_for_current_binding(monkeypatch):
+    from utils.conversations import workerd_finalization_status
+
+    binding = {
+        'finalization_engine': 'go',
+        'finalization_owner_epoch': 2,
+        'finalization_revision': 3,
+    }
+    job = {
+        **binding,
+        'uid': 'uid-1',
+        'conversation_id': 'conversation-1',
+        'processing_trigger': 'sync_update',
+        'status': 'leased',
+        'attempt_count': 0,
+    }
+    monkeypatch.setattr(
+        lifecycle_service.conversations_db,
+        'get_conversation',
+        lambda *_: {**binding, 'finalization_job_id': 'job-1'},
+    )
+    monkeypatch.setattr(lifecycle_service.jobs_db, 'get_finalization_job', lambda _: job)
+    read = MagicMock(return_value={'status': 'queued', 'attempt_count': 2, 'terminal_outcome': 'unknown'})
+    monkeypatch.setattr(workerd_finalization_status, 'read_status', read)
+    status = lifecycle_service.get_finalization_status('uid-1', 'conversation-1')
+    read.assert_called_once_with('uid-1', 'conversation-1', 'job-1', 3)
+    assert status is not None
+    assert (status['status'], status['terminal'], status['retryable'], status['attempt_count']) == (
+        'queued',
+        False,
+        True,
+        2,
+    )
+
+    read.side_effect = workerd_finalization_status.StatusUnavailable()
+    status = lifecycle_service.get_finalization_status('uid-1', 'conversation-1')
+    assert status is not None
+    assert (status['status'], status['terminal'], status['retryable'], status['attempt_count']) == (
+        'leased',
+        False,
+        True,
+        0,
+    )
+
+    read.reset_mock()
+    job['finalization_owner_epoch'] = 1
+    assert lifecycle_service.get_finalization_status('uid-1', 'conversation-1') is None
+    read.assert_not_called()
+
+
+def test_completed_folded_job_status_survives_handback(monkeypatch):
+    from utils.conversations import workerd_finalization_status
+
+    custody = {
+        'generation': 'conversation_v1',
+        'job_id': 'job-1',
+        'uid': 'uid-1',
+        'conversation_id': 'conversation-1',
+        'processing_trigger': 'sync_update',
+        'finalization_engine': 'go',
+        'finalization_owner_epoch': 2,
+        'finalization_revision': 3,
+        'status': 'completed',
+        'terminal_outcome': 'success',
+        'fanout_status': 'completed',
+        'go_fanout_sync_revision': 5,
+        'handed_back_sync_revision': 5,
+    }
+    source = {
+        'finalization_engine': 'python',
+        'finalization_owner_epoch': 3,
+        'finalization_revision': 3,
+        'finalization_job_id': 'job-1',
+        'go_finalization_custody': custody,
+    }
+    monkeypatch.setattr(lifecycle_service.conversations_db, 'get_conversation', lambda *_: source)
+    lookup = MagicMock(return_value=None)
+    read = MagicMock()
+    monkeypatch.setattr(lifecycle_service.jobs_db, 'get_finalization_job', lookup)
+    monkeypatch.setattr(workerd_finalization_status, 'read_status', read)
+
+    status = lifecycle_service.get_finalization_status('uid-1', 'conversation-1')
+    assert status is not None
+    assert status['job_id'] == 'job-1'
+    assert status['status'] == 'completed' and status['terminal'] is True
+    assert status['terminal_outcome'] == 'success' and status['fanout_status'] == 'completed'
+    assert lifecycle_service.get_finalization_status('wrong-user', 'conversation-1') is None
+    source['finalization_owner_epoch'] = 4
+    assert lifecycle_service.get_finalization_status('uid-1', 'conversation-1') is None
+    lookup.assert_not_called()
+    read.assert_not_called()
+
+
 def test_byok_live_session_uses_pusher_even_when_platform_jobs_use_cloud_tasks(monkeypatch):
     intent = {'job_id': 'job-1', 'status': 'blocked_byok', 'dispatch_generation': 1, 'requires_byok': True}
     enqueue = MagicMock()
@@ -684,16 +778,14 @@ async def _inline_run_blocking(_executor, func, *args, **kwargs):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(('status', 'expected_code'), [('busy', 409), ('completed', 200)])
-@pytest.mark.parametrize('deadline', ['false', 'true'])
+@pytest.mark.parametrize('deadline', ['true'])
 async def test_sync_reprocess_response_preserves_status_and_logs_busy_without_ids(
     monkeypatch, caplog, status, expected_code, deadline
 ):
     from utils.batch_pipeline import enrichment
 
-    monkeypatch.setenv('FIRST_SUMMARY_DEADLINE_ENABLED', deadline)
-
     async def run(executor, func, *args, **kwargs):
-        expected = finalization_router.postprocess_executor if deadline == 'true' else finalization_router.sync_executor
+        expected = finalization_router.postprocess_executor
         assert executor is expected
         return func(*args, **kwargs)
 
@@ -866,7 +958,7 @@ async def test_worker_retries_processing_failure_before_final_attempt(monkeypatc
 
     assert response.status_code == 500
     assert json.loads(response.body) == {'status': 'retry'}
-    retryable.assert_called_once_with('job-1', 1, 1, 'processing_failed')
+    retryable.assert_called_once_with('job-1', 1, 1, 'deterministic_processing_failed')
 
 
 @pytest.mark.anyio
@@ -944,7 +1036,7 @@ async def test_worker_dead_letters_the_final_failed_attempt(monkeypatch):
 
     assert response.status_code == 200
     assert json.loads(response.body) == {'status': 'dead_letter'}
-    dead_letter.assert_called_once_with('job-1', 1, 1, 3, failure_code='processing_failed')
+    dead_letter.assert_called_once_with('job-1', 1, 1, 3, failure_code='deterministic_processing_failed')
 
 
 @pytest.mark.anyio
@@ -1000,7 +1092,12 @@ async def test_recovery_minimum_ends_on_first_failure_only_when_enabled(
     else:
         assert response.status_code == 500
         terminal.assert_not_called()
-        retryable.assert_called_once_with('job-1', 1, 3, 'processing_failed')
+        failure_code = (
+            'transient_processing_failed'
+            if isinstance(source_error, TimeoutError)
+            else 'deterministic_processing_failed'
+        )
+        retryable.assert_called_once_with('job-1', 1, 3, failure_code)
 
 
 @pytest.mark.anyio
@@ -1071,7 +1168,7 @@ async def test_worker_durable_failure_budget_survives_a_new_task_generation(monk
     assert response.status_code == 200
     assert json.loads(response.body) == {'status': 'dead_letter'}
     assert finalizer.await_args.kwargs['final_attempt'] is True
-    dead_letter.assert_called_once_with('job-1', 9, 8, 5, failure_code='processing_failed')
+    dead_letter.assert_called_once_with('job-1', 9, 8, 5, failure_code='deterministic_processing_failed')
     retryable.assert_not_called()
 
 
@@ -1181,7 +1278,16 @@ async def test_worker_completes_claimed_job(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_worker_forwards_rest_force_processing_mode_from_the_durable_job(monkeypatch):
+@pytest.mark.parametrize(
+    ('force_process', 'trigger', 'background_flex_eligible'),
+    [
+        (True, ProcessingTrigger.CLIENT_FINALIZE, False),
+        (False, ProcessingTrigger.CAPTURE_END, True),
+    ],
+)
+async def test_worker_forwards_processing_mode_from_the_durable_job(
+    monkeypatch, force_process, trigger, background_flex_eligible
+):
     monkeypatch.setattr(finalization_router, 'run_blocking', _inline_run_blocking)
     monkeypatch.setattr(finalization_router, 'try_acquire_job_run_lock', lambda key: 'lock-token')
     monkeypatch.setattr(finalization_router, 'release_job_run_lock', lambda key, token: None)
@@ -1194,7 +1300,7 @@ async def test_worker_forwards_rest_force_processing_mode_from_the_durable_job(m
         lambda job_id: {
             'uid': 'uid-1',
             'conversation_id': 'conversation-1',
-            'force_process': True,
+            'force_process': force_process,
             'created_at': 'accepted-at',
         },
     )
@@ -1214,7 +1320,9 @@ async def test_worker_forwards_rest_force_processing_mode_from_the_durable_job(m
         finalization_job_id='job-1',
         dispatch_generation=1,
         lease_epoch=1,
-        trigger=ProcessingTrigger.CLIENT_FINALIZE,
+        trigger=trigger,
+        selfheal_pilot_id=None,
+        background_flex_eligible=background_flex_eligible,
         final_attempt=False,
     )
 
@@ -1290,7 +1398,85 @@ async def test_worker_closes_a_fenced_finalization_without_fanout(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_worker_requeues_an_unexpected_failure_after_claim(monkeypatch):
+@pytest.mark.parametrize('preview,owned', [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize('reason', ['recording_privacy_changed', 'account_deleted'])
+async def test_worker_drops_batch_recording_privacy_refusal_at_registration(
+    monkeypatch, caplog, preview, owned, reason
+):
+    row = {
+        'id': 'conversation-1',
+        'record_lane_owner': 'batch_live_v1',
+        'private_cloud_sync_enabled': True,
+        'server_batch_only': True,
+        'has_content': True,
+        'server_batch_audio_start': 1,
+        'server_batch_audio_end': 2,
+    }
+    conversation = SimpleNamespace(
+        transcript_segments=[object()] if preview else [],
+        status=ConversationStatus.completed,
+        geolocation=None,
+        discarded=False,
+        model_dump=lambda: {},
+    )
+    monkeypatch.setattr(finalization_router, 'run_blocking', _inline_run_blocking)
+    monkeypatch.setattr(finalization_router, 'try_acquire_job_run_lock', lambda key: 'lock-token')
+    monkeypatch.setattr(finalization_router, 'release_job_run_lock', lambda key, token: None)
+    monkeypatch.setattr(
+        jobs_db, 'claim_finalization_job', lambda *args, **kwargs: {'status': 'claimed', 'lease_epoch': 9}
+    )
+    monkeypatch.setattr(
+        jobs_db, 'get_finalization_job', lambda job_id: {'uid': 'uid-1', 'conversation_id': 'conversation-1'}
+    )
+    monkeypatch.setattr(finalization_router, 'get_listen_finalization_tasks_max_attempts_for_worker', lambda: 3)
+    monkeypatch.setattr(persisted_finalizer, 'run_blocking', _inline_run_blocking)
+    monkeypatch.setattr(
+        persisted_finalizer, '_load_admitted_conversation', AsyncMock(return_value=(None, row, conversation))
+    )
+    monkeypatch.setattr(persisted_finalizer, 'get_cached_user_geolocation', lambda uid: None)
+    failure = MagicMock()
+    monkeypatch.setattr(persisted_finalizer, 'record_finalization_failure', failure)
+    refusal = BatchPrivacyBlocked(reason)
+    error: Exception = refusal
+    if preview:
+        wrapped = HTTPException(
+            status_code=500, detail=persisted_finalizer.GENERIC_CONVERSATION_PROCESSING_ERROR_DETAIL
+        )
+        wrapped.__cause__ = refusal
+        error = wrapped
+    register = MagicMock(side_effect=error)
+    monkeypatch.setattr(persisted_finalizer, 'register_recording', register)
+    fanout = MagicMock()
+    monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'claim_finalization_fanout', fanout)
+    fenced_completion = MagicMock(return_value=owned)
+    retryable = MagicMock()
+    dead_letter = MagicMock()
+    monkeypatch.setattr(jobs_db, 'mark_finalization_fenced', fenced_completion)
+    monkeypatch.setattr(jobs_db, 'mark_finalization_retryable', retryable)
+    monkeypatch.setattr(finalization_router, 'final_attempt_failed', dead_letter)
+
+    response = await finalization_router.run_listen_finalization_job(
+        _Request({'job_id': 'job-1', 'dispatch_generation': 1}), task_retry_count=2
+    )
+
+    failure.assert_not_called()
+    assert 'failure=processing_failed' not in caplog.text
+    if owned:
+        assert response.status_code == 200
+        assert json.loads(bytes(response.body)) == {'status': 'dropped', 'reason': 'batch_privacy_blocked'}
+        assert f'failure=batch_privacy_blocked reason={reason}' in caplog.text
+    else:
+        assert response.status_code == 409
+        assert json.loads(bytes(response.body)) == {'status': 'completion_conflict'}
+    register.assert_called_once()
+    fenced_completion.assert_called_once_with('job-1', 1, 9, privacy_reason=refusal.reason)
+    fanout.assert_not_called()
+    retryable.assert_not_called()
+    dead_letter.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_worker_requeues_an_unexpected_failure_after_claim(monkeypatch, caplog):
     monkeypatch.setattr(finalization_router, 'run_blocking', _inline_run_blocking)
     monkeypatch.setattr(finalization_router, 'try_acquire_job_run_lock', lambda key: 'lock-token')
     monkeypatch.setattr(finalization_router, 'release_job_run_lock', lambda key, token: None)
@@ -1314,6 +1500,8 @@ async def test_worker_requeues_an_unexpected_failure_after_claim(monkeypatch):
     assert response.status_code == 500
     assert json.loads(response.body) == {'status': 'retry'}
     retryable.assert_called_once_with('job-1', 1, 9, 'worker_failed')
+    assert 'reason=worker_failed' in caplog.text
+    assert 'raw text' not in caplog.text
 
 
 @pytest.mark.anyio
@@ -1401,7 +1589,8 @@ async def test_pusher_dead_peer_timeout_terminalizes_as_failure(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_pusher_claims_the_durable_job_before_finalizing(monkeypatch):
+@pytest.mark.parametrize('rollover', [False, True])
+async def test_pusher_claims_the_durable_job_before_finalizing(monkeypatch, rollover):
     websocket = _PusherWebSocket()
     claim = MagicMock(return_value={'status': 'claimed', 'lease_epoch': 7, 'attempt_count': 1})
     completed = MagicMock(return_value=True)
@@ -1412,7 +1601,13 @@ async def test_pusher_claims_the_durable_job_before_finalizing(monkeypatch):
     monkeypatch.setattr(pusher_finalization, 'finalize_persisted_conversation', finalizer)
 
     await pusher_finalization.process_conversation_task(
-        'uid-1', 'conversation-1', 'en', websocket, finalization_job_id='job-1', dispatch_generation=3
+        'uid-1',
+        'conversation-1',
+        'en',
+        websocket,
+        finalization_job_id='job-1',
+        dispatch_generation=3,
+        background_rollover=rollover,
     )
 
     claim.assert_called_once_with(
@@ -1429,6 +1624,7 @@ async def test_pusher_claims_the_durable_job_before_finalizing(monkeypatch):
         finalization_job_id='job-1',
         dispatch_generation=3,
         lease_epoch=7,
+        background_structure=rollover,
         final_attempt=False,
     )
     completed.assert_called_once_with('job-1', 3, 7)
@@ -1532,11 +1728,11 @@ async def test_pusher_requeues_an_unexpected_failure_after_claim(monkeypatch):
         'uid-1', 'conversation-1', 'en', websocket, finalization_job_id='job-1', dispatch_generation=3
     )
 
-    retryable.assert_called_once_with('job-1', 3, 4, 'worker_failed')
+    retryable.assert_called_once_with('job-1', 3, 4, 'deterministic_processing_failed')
     retries.assert_called_once_with()
     assert json.loads(websocket.sent[0][4:]) == {
         'conversation_id': 'conversation-1',
-        'error': 'processing_failed',
+        'error': 'deterministic_processing_failed',
         'terminal': False,
     }
 
@@ -1569,11 +1765,11 @@ async def test_pusher_does_not_dead_letter_a_job_whose_only_claims_were_session_
         'uid-1', 'conversation-1', 'en', websocket, finalization_job_id='job-1', dispatch_generation=3
     )
 
-    retryable.assert_called_once_with('job-1', 3, 9, 'processing_failed')
+    retryable.assert_called_once_with('job-1', 3, 9, 'deterministic_processing_failed')
     dead_letter.assert_not_called()
     assert json.loads(websocket.sent[0][4:]) == {
         'conversation_id': 'conversation-1',
-        'error': 'processing_failed',
+        'error': 'deterministic_processing_failed',
         'terminal': False,
     }
 
@@ -1607,11 +1803,11 @@ async def test_pusher_dead_letters_a_job_that_exhausted_its_attempt_budget(monke
         'uid-1', 'conversation-1', 'en', websocket, finalization_job_id='job-1', dispatch_generation=3
     )
 
-    dead_letter.assert_called_once_with('job-1', 3, 4, 5, failure_code='processing_failed')
+    dead_letter.assert_called_once_with('job-1', 3, 4, 5, failure_code='deterministic_processing_failed')
     retryable.assert_not_called()
     assert json.loads(websocket.sent[0][4:]) == {
         'conversation_id': 'conversation-1',
-        'error': 'processing_failed',
+        'error': 'deterministic_processing_failed',
         'terminal': True,
     }
 
@@ -1638,10 +1834,10 @@ async def test_pusher_lease_loss_never_terminalizes_a_newer_finalization_owner(m
         'uid-1', 'conversation-1', 'en', websocket, finalization_job_id='job-1', dispatch_generation=3
     )
 
-    dead_letter.assert_called_once_with('job-1', 3, 4, 5, failure_code='processing_failed')
+    dead_letter.assert_called_once_with('job-1', 3, 4, 5, failure_code='deterministic_processing_failed')
     assert json.loads(websocket.sent[0][4:]) == {
         'conversation_id': 'conversation-1',
-        'error': 'processing_failed',
+        'error': 'deterministic_processing_failed',
         'terminal': False,
     }
 
@@ -1716,18 +1912,10 @@ async def test_v2_pusher_result_includes_rejected_generation(monkeypatch):
     }
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize(('final_attempt', 'expect_completion'), [(False, False), (True, True)])
-async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retries_remain(
-    monkeypatch, final_attempt, expect_completion
-):
-    """Runs the real finalizer over the real fanout with an app endpoint answering 530.
+def _stub_real_finalizer_over_failing_webhook(monkeypatch, status_code):
+    """Real finalizer and real fanout; one installed app's webhook answers ``status_code``.
 
-    A third-party endpoint that has been down for days (webhook health only
-    auto-disables after 72h) failed every attempt of the durable job, so the
-    conversation dead-lettered and its capture journey ended in `failure`. The
-    terminal attempt dead-letters whatever the delivery does, so it drops the
-    delivery and completes the conversation instead.
+    Returns the webhook client and the fanout-completion mock.
     """
 
     async def inline_run_blocking(_executor, func, *args, **kwargs):
@@ -1753,7 +1941,7 @@ async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retrie
         external_integration=SimpleNamespace(webhook_url='https://app.test/hook'),
         triggers_on_conversation_creation=lambda: True,
     )
-    response = MagicMock(status_code=530, text='origin unreachable')
+    response = MagicMock(status_code=status_code, text='origin unreachable')
     client = AsyncMock()
     client.post = AsyncMock(return_value=response)
 
@@ -1774,7 +1962,7 @@ async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retrie
     monkeypatch.setattr(
         persisted_finalizer.lifecycle_service,
         'claim_finalization_fanout',
-        lambda *args: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
+        lambda *args, **kwargs: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
     )
     completed = MagicMock(return_value=True)
     monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'complete_finalization_fanout', completed)
@@ -1786,6 +1974,25 @@ async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retrie
     monkeypatch.setattr(app_integrations, 'get_webhook_client', lambda: client)
     monkeypatch.setattr(app_integrations, 'record_app_webhook_failure', MagicMock(return_value=0))
     monkeypatch.setattr(app_integrations, '_handle_webhook_health_action', MagicMock())
+
+    return client, completed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(('final_attempt', 'expect_completion'), [(False, False), (True, True)])
+async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retries_remain(
+    monkeypatch, final_attempt, expect_completion
+):
+    """Runs the real finalizer over the real fanout with an app endpoint answering 530.
+
+    A third-party endpoint that has been down for days (webhook health only
+    auto-disables after 72h) failed every attempt of the durable job, so the
+    conversation dead-lettered and its capture journey ended in `failure`. The
+    terminal attempt dead-letters whatever the delivery does, so it drops the
+    delivery and completes the conversation instead.
+    """
+
+    client, completed = _stub_real_finalizer_over_failing_webhook(monkeypatch, 530)
 
     async def finalize():
         return await persisted_finalizer.finalize_persisted_conversation(
@@ -1805,6 +2012,104 @@ async def test_a_webhook_stuck_on_5xx_only_strands_the_conversation_while_retrie
             await finalize()
         completed.assert_not_called()
     assert client.post.await_count == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('generation_handoff', [False, True])
+async def test_a_webhook_answering_503_for_the_whole_budget_drops_on_the_delivery_that_would_dead_letter(
+    monkeypatch, caplog, generation_handoff
+):
+    """SCA-6940: drive the Cloud Tasks handler, real finalizer and real fanout through the full budget.
+
+    An installed app answering 503 for hours raised ExternalIntegrationFanoutError,
+    which classified as a deterministic processing failure and dead-lettered at
+    the 4-attempt burst while the drop guard waited for the 5th: 20 conversations
+    ended before meeting receipt, keyframes and episode work. A retryable app
+    delivery now keeps the full budget, and the delivery that would dead-letter
+    drops it and completes the job. With ``generation_handoff`` reconciliation
+    reissued each task, so the Cloud Tasks retry header is always 0 and only the
+    durable attempt count carries the budget.
+    """
+    max_attempts = 5
+    client, fanout_completed = _stub_real_finalizer_over_failing_webhook(monkeypatch, 503)
+    state = {'attempt_count': 0}
+
+    def mark_retryable(job_id, generation, lease_epoch, reason, **kwargs):
+        assert reason == 'transient_processing_failed'
+        state['attempt_count'] += 1
+        return True
+
+    monkeypatch.setattr(finalization_router, 'run_blocking', _inline_run_blocking)
+    monkeypatch.setattr(finalization_router, 'try_acquire_job_run_lock', lambda key: 'lock-token')
+    monkeypatch.setattr(finalization_router, 'release_job_run_lock', lambda key, token: None)
+    monkeypatch.setattr(finalization_router, '_durable_attempt_cap_enabled', lambda: True)
+    monkeypatch.setattr(
+        jobs_db,
+        'claim_finalization_job',
+        lambda *args, **kwargs: {'status': 'claimed', 'lease_epoch': 3, 'attempt_count': state['attempt_count']},
+    )
+    monkeypatch.setattr(
+        jobs_db,
+        'get_finalization_job',
+        lambda job_id: {'uid': 'uid-1', 'conversation_id': 'conversation-1', 'created_at': 'accepted-at'},
+    )
+    monkeypatch.setattr(jobs_db, 'mark_finalization_retryable', mark_retryable)
+    job_completed = MagicMock(return_value=True)
+    monkeypatch.setattr(jobs_db, 'mark_finalization_completed', job_completed)
+    dead_letter = MagicMock(return_value='dead_letter')
+    monkeypatch.setattr(finalization_router, 'final_attempt_failed', dead_letter)
+    monkeypatch.setattr(finalization_router, 'record_capture_finalization_terminal', MagicMock())
+    monkeypatch.setattr(finalization_router, 'record_conversation_finalization_client_terminal', MagicMock())
+    monkeypatch.setattr(
+        finalization_router, 'get_listen_finalization_tasks_max_attempts_for_worker', lambda: max_attempts
+    )
+
+    statuses = []
+    with caplog.at_level(logging.INFO, logger=app_integrations.logger.name):
+        for delivery in range(max_attempts):
+            response = await finalization_router.run_listen_finalization_job(
+                _Request({'job_id': 'job-1', 'dispatch_generation': 2 + (delivery if generation_handoff else 0)}),
+                task_retry_count=0 if generation_handoff else delivery,
+            )
+            statuses.append((response.status_code, json.loads(response.body)['status']))
+
+    assert statuses == [(500, 'retry')] * (max_attempts - 1) + [(200, 'done')]
+    dead_letter.assert_not_called()
+    job_completed.assert_called_once()
+    fanout_completed.assert_called_once()
+    assert client.post.await_count == max_attempts
+    drops = [r for r in caplog.records if 'durable webhook delivery dropped on final attempt' in r.getMessage()]
+    assert len(drops) == 1
+
+
+def test_retryable_app_delivery_failure_keeps_the_full_attempt_budget():
+    from config.conversation_processing_retry import TRANSIENT_PROCESSING_FAILURE
+    from utils.conversations.processing_retry import processing_failure_code
+
+    try:
+        try:
+            raise app_integrations.ExternalIntegrationFanoutError('1 durable integration deliveries failed')
+        except app_integrations.ExternalIntegrationFanoutError as cause:
+            raise ConversationFinalizationError('processing_failed') from cause
+    except ConversationFinalizationError as error:
+        assert processing_failure_code(error) == TRANSIENT_PROCESSING_FAILURE
+
+
+@pytest.mark.parametrize('max_attempts', [3, 4, 5, 8])
+def test_drop_guard_and_dead_letter_agree_on_every_attempt_on_both_workers(monkeypatch, max_attempts):
+    """The fanout's `final_attempt` must be true exactly where a fanout failure dead-letters."""
+    from config.conversation_processing_retry import TRANSIENT_PROCESSING_FAILURE, finalization_attempt_is_terminal
+
+    monkeypatch.setattr(
+        finalization_router, 'get_listen_finalization_tasks_max_attempts_for_worker', lambda: max_attempts
+    )
+    monkeypatch.setattr(pusher_finalization, 'get_listen_finalization_tasks_max_attempts', lambda: max_attempts)
+    for failed in range(max_attempts):
+        dead_letters = finalization_attempt_is_terminal(failed + 1, max_attempts, TRANSIENT_PROCESSING_FAILURE)
+        for task_retry_count in {0, failed}:
+            assert finalization_router._integration_delivery_is_final(task_retry_count, failed) is dead_letters
+        assert pusher_finalization._attempt_is_terminal(failed, TRANSIENT_PROCESSING_FAILURE) is dead_letters
+        assert dead_letters is (failed + 1 >= max_attempts)
 
 
 @pytest.mark.anyio
@@ -1903,7 +2208,7 @@ async def test_completed_conversation_replays_only_the_durable_fanout_boundary(
     monkeypatch.setattr(
         persisted_finalizer.lifecycle_service,
         'claim_finalization_fanout',
-        lambda *args: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
+        lambda *args, **kwargs: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
     )
     completed = MagicMock(return_value=True)
     monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'complete_finalization_fanout', completed)
@@ -1958,7 +2263,7 @@ async def test_async_finalizer_records_degraded_redis_location_fallback(monkeypa
     monkeypatch.setattr(
         persisted_finalizer.lifecycle_service,
         'claim_finalization_fanout',
-        lambda *args: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
+        lambda *args, **kwargs: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
     )
     monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'complete_finalization_fanout', lambda *args: True)
     monkeypatch.setattr(persisted_finalizer, 'extract_memories', MagicMock())
@@ -2338,7 +2643,7 @@ async def test_finalizer_runs_derived_effects_only_after_winning_claim(monkeypat
     monkeypatch.setattr(
         persisted_finalizer.lifecycle_service,
         'claim_finalization_fanout',
-        lambda *args: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
+        lambda *args, **kwargs: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
     )
     monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'complete_finalization_fanout', complete)
     monkeypatch.setattr(persisted_finalizer, 'trigger_external_integrations', integrations)
@@ -2400,7 +2705,7 @@ async def test_finalizer_completes_when_an_app_permanently_rejects_the_delivery(
     monkeypatch.setattr(
         persisted_finalizer.lifecycle_service,
         'claim_finalization_fanout',
-        lambda *args: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
+        lambda *args, **kwargs: {'status': 'claimed', 'fanout_key': 'conversation:conversation-1:finalization'},
     )
     monkeypatch.setattr(persisted_finalizer.lifecycle_service, 'complete_finalization_fanout', complete)
 
@@ -2475,19 +2780,20 @@ async def test_finalizer_summary_vector_requires_visible_structure_and_winning_c
         id='conversation-1',
         status=ConversationStatus.completed,
         discarded=discarded,
+        recording=terminal == 'recording',
         structured=(
             SimpleNamespace(title='Meeting', title_provenance='server_minimum' if vector_case == 'minimum' else None)
             if structured
             else None
         ),
     )
-    emits = emits and vector_case != 'minimum'
+    emits = emits and vector_case != 'minimum' and terminal != 'recording'
     events = []
 
     async def inline_run_blocking(_executor, func, *args, **kwargs):
         return func(*args, **kwargs)
 
-    def claim(*args):
+    def claim(*args, **kwargs):
         events.append('claim')
         return {'status': claim_status, 'fanout_key': 'fixture'}
 
@@ -2527,7 +2833,8 @@ async def test_finalizer_summary_vector_requires_visible_structure_and_winning_c
             'id': conversation.id,
             'status': 'completed',
             'deleted': deleted,
-            persisted_finalizer.TERMINAL_NO_DERIVED_EFFECTS_FIELD: terminal,
+            persisted_finalizer.TERMINAL_NO_DERIVED_EFFECTS_FIELD: terminal is True,
+            'recording': terminal == 'recording',
         },
     )
     monkeypatch.setattr(persisted_finalizer, 'deserialize_conversation', deserialize)
@@ -2599,7 +2906,9 @@ def _budget_counter(cause):
 
 
 def _dead_letter_counter(cause):
-    return finalization_service.OMI_CONVERSATION_FINALIZATION_DEAD_LETTER_TOTAL.labels(cause=cause)._value.get()
+    return finalization_service.OMI_CONVERSATION_FINALIZATION_DEAD_LETTER_TOTAL.labels(
+        cause=cause, engine='python', population='other'
+    )._value.get()
 
 
 @pytest.mark.anyio
@@ -2617,10 +2926,13 @@ async def test_first_budget_exhaustion_acknowledges_with_a_delayed_requeue(monke
     monkeypatch.setattr(
         jobs_db, 'get_finalization_job', lambda job_id: {'uid': 'uid-1', 'conversation_id': 'conversation-1'}
     )
+    # A delayed second budget requires evidence of a transient failure.
+    error = ConversationFinalizationError('processing_failed')
+    error.__context__ = TimeoutError('synthetic provider timeout')
     monkeypatch.setattr(
         finalization_router,
         'finalize_persisted_conversation',
-        AsyncMock(side_effect=ConversationFinalizationError('processing_failed')),
+        AsyncMock(side_effect=error),
     )
     requeued = MagicMock(return_value='requeued')
     retryable = MagicMock()
@@ -2634,7 +2946,7 @@ async def test_first_budget_exhaustion_acknowledges_with_a_delayed_requeue(monke
 
     assert response.status_code == 200
     assert json.loads(response.body) == {'status': 'delayed_requeue'}
-    requeued.assert_called_once_with('job-1', 1, 1, 5, failure_code='processing_failed')
+    requeued.assert_called_once_with('job-1', 1, 1, 5, failure_code='transient_processing_failed')
     retryable.assert_not_called()
 
 
@@ -2973,7 +3285,7 @@ async def test_success_path_is_unchanged_and_never_grants_a_requeue(monkeypatch,
 def test_dead_letter_counters_zero_initialize_the_closed_cause_set():
     causes = set(finalization_service.FINALIZATION_DEAD_LETTER_CAUSES)
     dead_letter_children = {
-        sample.labels['cause']
+        (sample.labels['cause'], sample.labels['engine'], sample.labels['population'])
         for sample in list(finalization_service.OMI_CONVERSATION_FINALIZATION_DEAD_LETTER_TOTAL.collect())[0].samples
     }
     requeue_children = {
@@ -2982,8 +3294,20 @@ def test_dead_letter_counters_zero_initialize_the_closed_cause_set():
             0
         ].samples
     }
-    assert dead_letter_children == causes
+    assert dead_letter_children == {
+        (cause, 'python', population) for cause in causes for population in ('ordinary_sync', 'other')
+    }
     assert requeue_children == causes
     # The normalizer is load-bearing for the reconciler's wider live codes.
     assert finalization_service._normalize_dead_letter_cause('record_owner_contention') == 'unknown'
     assert finalization_service._normalize_dead_letter_cause('refresh_lease_busy') == 'refresh_lease_busy'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claim_status', ['claimed', 'completed'])
+async def test_recording_completed_replay_suppresses_fallback_intelligence(monkeypatch, caplog, claim_status):
+    await test_finalizer_summary_vector_requires_visible_structure_and_winning_claim(
+        monkeypatch, claim_status, False, False, True, True, 'success', caplog, 'recording'
+    )
+    persisted_finalizer.extract_memories.assert_not_called()
+    persisted_finalizer.trigger_external_integrations.assert_not_called()

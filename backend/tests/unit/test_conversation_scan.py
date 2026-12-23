@@ -489,11 +489,12 @@ def test_decode_past_the_deadline_never_yields_that_row(monkeypatch):
     real_prepare = conversation_scan.prepare_conversation_for_read
     calls = [0]
 
-    def slow_decode(raw, uid):
+    def slow_decode(raw, uid, *, read_budget):
+        assert read_budget is budget
         calls[0] += 1
         if calls[0] == 2:
             clock_now[0] += 10.0  # the second row's decode overruns the deadline
-        return real_prepare(raw, uid)
+        return real_prepare(raw, uid, read_budget=read_budget)
 
     monkeypatch.setattr(conversation_scan, 'prepare_conversation_for_read', slow_decode)
     client = _StrictClient(UID, [_stored('c0', 0), _stored('c1', 1)])
@@ -1004,10 +1005,8 @@ def _speaker_client(monkeypatch, docs, budget=None):
         ),
     )
     if budget is not None:
-        monkeypatch.setattr(
-            conversations_router.conversation_scan_db, 'conversation_scan_budget', lambda request, route: budget
-        )
-    monkeypatch.setattr(conversations_router.users_db, 'get_person', lambda uid, pid: {'id': pid})
+        monkeypatch.setattr(conversations_router, 'list_read_budget_for_request', lambda request, **kwargs: budget)
+    monkeypatch.setattr(conversations_router.users_db, 'get_person', lambda uid, pid, **_kwargs: {'id': pid})
     monkeypatch.setattr(auth_endpoints, 'check_rate_limit', lambda *a, **k: (True, 9, 0))
     app = FastAPI()
     app.include_router(conversations_router.router)

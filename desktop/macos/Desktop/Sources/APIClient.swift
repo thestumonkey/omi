@@ -162,6 +162,7 @@ actor APIClient {
     requireAuth: Bool = true,
     customBaseURL: String? = nil,
     includeBYOK: Bool = true,
+    recordingDetailOpen: Bool = false,
     expectedOwnerId: String? = nil,
     authorizationSnapshot: RuntimeOwnerAuthorizationSnapshot? = nil
   ) async throws -> T {
@@ -193,6 +194,9 @@ actor APIClient {
       requireAuth: requireAuth,
       includeBYOK: includeBYOK,
       expectedAuthOwnerId: authOwnerId)
+    if recordingDetailOpen {
+      request.setValue("1", forHTTPHeaderField: "X-Omi-Recording-Detail")
+    }
     try validateExpectedOwner(authPolicy)
 
     return try await performRequest(
@@ -248,7 +252,8 @@ actor APIClient {
     customBaseURL: String? = nil,
     includeBYOK: Bool = true,
     expectedOwnerId: String? = nil,
-    authorizationSnapshot: RuntimeOwnerAuthorizationSnapshot? = nil
+    authorizationSnapshot: RuntimeOwnerAuthorizationSnapshot? = nil,
+    idempotencyKey: String? = nil
   ) async throws -> T {
     let authPolicy = try resolvedRequestAuthPolicy(
       expectedOwnerId: expectedOwnerId,
@@ -266,6 +271,9 @@ actor APIClient {
       includeBYOK: includeBYOK,
       expectedAuthOwnerId: authOwnerId)
     try validateExpectedOwner(authPolicy)
+    if let idempotencyKey {
+      request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+    }
 
     return try await performRequest(
       request,
@@ -929,19 +937,29 @@ extension APIClient {
     return try await get(endpoint, authorizationSnapshot: authorizationSnapshot)
   }
 
+  /// Resolve a source the user clicked before passing the row to shared navigation.
+  /// Pending selections also carry restores, so they must never imply an open.
+  func openSourceConversation(id: String) async throws -> ServerConversation {
+    try await getConversation(id: id, userOpen: true)
+  }
+
   /// Fetches a single conversation by ID
   func getConversation(
     id: String,
     includeDiscarded: Bool? = nil,
-    authorizationSnapshot: RuntimeOwnerAuthorizationSnapshot? = nil
+    authorizationSnapshot: RuntimeOwnerAuthorizationSnapshot? = nil,
+    polling: Bool = false,
+    userOpen: Bool = false
   ) async throws -> ServerConversation {
-    let queryItems =
+    var queryItems =
       includeDiscarded.map {
         [URLQueryItem(name: "include_discarded", value: String($0))]
       } ?? []
+    if polling { queryItems.append(URLQueryItem(name: "status_poll", value: "1")) }
     return try await get(
       "v1/conversations/\(id)",
       queryItems: queryItems,
+      recordingDetailOpen: userOpen && !polling,
       authorizationSnapshot: authorizationSnapshot)
   }
 
@@ -968,12 +986,6 @@ extension APIClient {
   /// conversation detail API.
   func getOmiCapture(id: String) async throws -> ServerConversation {
     try await get("v1/conversations/\(id)?source=omi&include_discarded=false")
-  }
-
-  /// Deletes a conversation by ID
-  func deleteConversation(id: String) async throws {
-    try await delete("v1/conversations/\(id)?cascade=true")
-    invalidateConversationsCountCache()
   }
 
   /// Updates the starred status of a conversation
@@ -1378,10 +1390,8 @@ extension APIClient {
     return goal
   }
 
-  /// Gets completed goals for history
-  func getCompletedGoals() async throws -> [Goal] {
-    let goals: [Goal] = try await get("v1/goals/completed")
-    return goals
+  func getGoalsIncludingEnded() async throws -> [OmiAPI.GoalResponse] {
+    try await get("v1/goals/all", queryItems: [URLQueryItem(name: "include_ended", value: "true")])
   }
 
   /// Completes a goal (marks as inactive with completed_at)

@@ -3,6 +3,7 @@
 import atexit
 from contextlib import contextmanager
 import importlib.util
+import logging
 import os
 import shutil
 import tempfile
@@ -29,6 +30,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from testing.import_isolation import restore_sys_modules_snapshot
+from testing.protobuf_collection_guard import (  # noqa: F401
+    pytest_pycollect_makemodule,
+    snapshot_guarded_protobuf_modules,
+)
+
+snapshot_guarded_protobuf_modules(origin="tests/unit/conftest.py")
+
 # Capture the pure resolver boundary before legacy suites replace package objects.
 import config.rollout_cohorts as _rollout_cohorts
 
@@ -42,6 +51,10 @@ def legacy_offline_spend_policy():
         patch.setenv('STT_CAP_OFFLINE_ENFORCEMENT', 'false')
         yield
 
+
+# Legacy suites exercise the shipped episode/capture shape. V3 contracts opt
+# in explicitly and verify the per-owner stage/kill-switch matrix.
+os.environ.setdefault('CONVERSATIONS_V3', 'off')
 
 from tests.unit.memory_import_isolation import (  # noqa: F401 — re-export for test modules
     AutoMockModule as _AutoMockModule,
@@ -246,6 +259,25 @@ _install_cachetools_stub()
 
 
 @pytest.fixture(autouse=True)
+def _restore_sys_modules_per_test():
+    """Undo function-scope ``sys.modules``, ``sys.meta_path``, and root logging mutations."""
+    root_logger = logging.getLogger()
+    saved_disable = root_logger.manager.disable
+    saved_level = root_logger.level
+    saved_handlers = list(root_logger.handlers)
+    with restore_sys_modules_snapshot():
+        try:
+            yield
+        finally:
+            if root_logger.manager.disable != saved_disable:
+                logging.disable(saved_disable)
+            if root_logger.level != saved_level:
+                root_logger.setLevel(saved_level)
+            if root_logger.handlers != saved_handlers:
+                root_logger.handlers[:] = saved_handlers
+
+
+@pytest.fixture(autouse=True)
 def _reset_live_stt_fleet_health():
     """Reset the module-level live STT fleet-health singleton in place.
 
@@ -300,6 +332,36 @@ def _reset_live_stt_fleet_health():
 
 
 @pytest.fixture(autouse=True)
+def _restore_logging_disable():
+    """Undo ``logging.disable`` left by a script ``main()`` under test.
+
+    Operator scripts such as ``scripts/record_seal_sweep.py`` silence logging for
+    clean CLI output. Left in place, it mutes ``assertLogs``/``caplog`` in every
+    later test of the same worker.
+    """
+    import logging
+
+    previous = logging.root.manager.disable
+    yield
+    logging.disable(previous)
+
+
+@pytest.fixture(autouse=True)
+def _restore_runtime_stage():
+    """Undo ``OMI_ENV_STAGE`` left by an operator script's ``main()`` under test.
+
+    Left at ``prod``, it makes every later test in the same process read a production
+    runtime (``test_llm_gateway_client_config`` fails on it).
+    """
+    previous = os.environ.get('OMI_ENV_STAGE')
+    yield
+    if previous is None:
+        os.environ.pop('OMI_ENV_STAGE', None)
+    else:
+        os.environ['OMI_ENV_STAGE'] = previous
+
+
+@pytest.fixture(autouse=True)
 def isolated_dream_dynamic_control(monkeypatch):
     """Unit tests inject flag state instead of reading remote operator config."""
     from config import dream_control
@@ -329,3 +391,15 @@ def empty_rollout_cohorts(monkeypatch):
     monkeypatch.setattr(cohorts, '_members_resolver', members)
     monkeypatch.setattr(cohorts, '_load_resolver', lambda _uid: None)
     monkeypatch.setattr(cohorts, '_warm_resolver', warm)
+
+
+@pytest.fixture
+def public_dns(monkeypatch):
+    """Resolve every host to one public address, so the outbound SSRF guard
+    (utils.http_client.safe_request_target) passes in tests that mock httpx."""
+    import socket
+
+    monkeypatch.setattr(
+        'utils.http_client.socket.getaddrinfo',
+        lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+    )

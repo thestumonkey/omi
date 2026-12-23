@@ -26,9 +26,9 @@ from database.desktop_update_channels import (
     set_beta_admission_enabled,
 )
 from database.desktop_beta_breakglass import emergency_rollout_beta, rollback_beta
-from database.desktop_update_policy import default_desktop_update_policy, get_desktop_update_policy
+from utils.admin_key import has_valid_admin_key
 from database.redis_db import delete_generic_cache
-from utils.desktop_update_resolver import live_cache_key, resolve_pointer_release
+from utils.desktop_update_resolver import live_cache_key, publish_beta_pointer_release, resolve_pointer_release
 from utils.executors import db_executor, run_blocking
 from utils.github_releases import get_omi_github_releases, extract_key_value_pairs
 from utils.beta_candidate_evidence import BetaCandidateAdmissionError
@@ -62,24 +62,6 @@ def _sanitize_update_error(exc: ValueError) -> str:
     if "missing" in msg or "does not exist" in msg or "unavailable" in msg or "disabled" in msg:
         return "invalid_update_precondition"
     return "invalid_update_state"
-
-
-class DesktopUpdatePolicyResponse(BaseModel):
-    """Server-controlled desktop update banner policy."""
-
-    id: str = Field(description='Policy document identifier.')
-    active: bool = Field(description='Whether the update banner is active.')
-    severity: str = Field(description='Banner severity (none|banner|required).')
-    maximum_build_number: Optional[int] = Field(default=None, description='Max build unaffected by this policy.')
-    latest_build_number: Optional[int] = Field(default=None, description='Latest available build number.')
-    title: Optional[str] = Field(default=None, description='Banner title.')
-    message: Optional[str] = Field(default=None, description='Banner message body.')
-    cta_text: str = Field(default='Download latest', description='Call-to-action button text.')
-    download_url: str = Field(description='Download URL for the latest release.')
-    can_dismiss: bool = Field(default=True, description='Whether the user can dismiss the banner.')
-    platforms: Optional[List[str]] = Field(
-        default=None, description='Platforms this policy applies to (empty/None = all).'
-    )
 
 
 class DesktopWindowsUpdateFeedResponse(BaseModel):
@@ -541,7 +523,7 @@ def _pointer_release_to_entry(release: Dict[str, Any], channel: str, source: str
         "source": source,
         "release": {
             "tag_name": manifest["release_id"],
-            "published_at": manifest["published_at"],
+            "published_at": manifest.get("published_at") or manifest["created_at"],
             "body": "",
             "assets": assets,
         },
@@ -1112,17 +1094,8 @@ async def download_immutable_desktop_preview(slug: str, source_sha: str):
     return _preview_landing_response({"manifest": manifest})
 
 
-def _verify_admin_key(secret_key: str) -> None:
-    """Constant-time ADMIN_KEY check for the privileged release/cache routes.
-
-    Fails closed: an empty or unset configured ``ADMIN_KEY`` never authenticates,
-    and an empty presented ``secret_key`` never authenticates — a bare
-    ``secret_key != os.getenv('ADMIN_KEY')`` would pass when both are empty and
-    leaks the key via a non-constant-time ``!=`` comparison.
-    """
-    configured = os.getenv('ADMIN_KEY') or ''
-    # compare_digest raises TypeError on non-ASCII str — encode to bytes so a non-ASCII header 403s rather than 500s.
-    if not configured or not secret_key or not hmac.compare_digest(secret_key.encode(), configured.encode()):
+def _verify_admin_key(secret_key: str | None) -> None:
+    if not has_valid_admin_key(secret_key):
         raise HTTPException(status_code=403, detail='You are not authorized to perform this action')
 
 
@@ -1176,35 +1149,6 @@ async def delist_desktop_preview(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=_sanitize_update_error(exc)) from exc
     return {"success": True, **result}
-
-
-@router.get("/v2/desktop/update-policy", response_model=DesktopUpdatePolicyResponse)
-def get_desktop_update_policy_endpoint(
-    platform: str = Query(default="macos", pattern="^(macos|windows|linux)$"),
-    current_build: Optional[int] = Query(default=None, ge=0),
-):
-    """
-    Server-controlled desktop update banner policy.
-
-    Defaults to inactive when the Firestore document is missing. Configure
-    ``desktop_update_policy/current`` to show a dismissible banner or a required
-    manual-update prompt to future desktop clients.
-    """
-    try:
-        return get_desktop_update_policy(current_build=current_build, platform=platform)
-    except Exception as exc:
-        # The policy only accelerates manual recovery; clients still have the
-        # Sparkle appcast and stable manual download path when Firestore is unavailable.
-        logger.warning("desktop_update_policy_unavailable error_type=%s", type(exc).__name__)
-        record_fallback(
-            component="other",
-            from_mode="desktop_update_policy",
-            to_mode="desktop_update_appcast",
-            reason="other",
-            outcome="recovered",
-            log=logger,
-        )
-        return default_desktop_update_policy()
 
 
 @router.post("/v2/desktop/clear-cache", response_model=ClearCacheResponse)
@@ -1295,7 +1239,14 @@ async def mutate_broken_beta(
     except ValueError as exc:
         logger.info("beta_breakglass operation=%s result=conflict", request.operation)
         raise HTTPException(status_code=409, detail=_sanitize_update_error(exc)) from None
-    await run_blocking(db_executor, delete_generic_cache, live_cache_key("macos", "beta"))
+    if request.operation == "rollback":
+        release = {"pointer": receipt["pointer"], "manifest": receipt["manifest"]}
+        if await run_blocking(db_executor, publish_beta_pointer_release, release) is None:
+            raise HTTPException(
+                status_code=503, detail="Beta pointer committed. Retry the same request to refresh the feed."
+            )
+    else:
+        await run_blocking(db_executor, delete_generic_cache, live_cache_key("macos", "beta"))
     logger.warning(
         "beta_breakglass operation=%s request_id=%s actor=%s", request.operation, request.request_id, request.actor
     )

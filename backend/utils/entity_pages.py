@@ -5,15 +5,29 @@ Organization already fits knowledge_nodes.node_type (an unrestricted string),
 so no migration is needed. Summaries are a derived dream cache only.
 """
 
+from utils.conversations.layer import read_product as read_product_conversation
 from datetime import datetime, timezone
+from typing import Any, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from database import action_items, conversations, knowledge_graph, review_queries, review_store as store, users
+from database import transcript_multipart
 from models.entity_pages import ConversationRef, EntityPage, Fact, FactSource, TaskRef
+from models.memory_apply import ApplyStatus, WriterAdmissionError, WriterMode
+from models.product_memory import LedgerWriteReason, MemorySubjectScope
 from models.review import EntityRef, ReviewItem
+from utils.memory.canonical_memory_adapter import (
+    extraction_memory_id,
+    mint_direct_user_write_authority,
+    write_canonical_external_memory,
+)
+from utils.memory.knowledge_ledger import LedgerProvenance, evidence_id_for_ledger_provenance, save_fact
+from utils.memory.memory_system import ensure_canonical_apply_control_state
+from utils.memory.required_promotion import required_processing_payload
+from utils.other.list_budget import ListReadBudget, budgeted_document_get
 
 MAX_RELATED = 30
 # Each page considers at most 20 fact IDs and runs at most 20 fact source
@@ -29,18 +43,21 @@ def _id(value: str) -> str:
     return value
 
 
-def resolve_entity(uid: str, entity_id: str) -> dict:
+def resolve_entity(uid: str, entity_id: str, *, budget: Optional[ListReadBudget] = None) -> dict:
+    # Without a budget the read sequence is the released unbounded one, so the
+    # seam stays call-compatible for unbudgeted callers and their fakes.
+    budget_kwargs: dict[str, Any] = {'budget': budget} if budget is not None else {}
     _id(entity_id)
-    node = knowledge_graph.get_knowledge_node(uid, entity_id) or {}
+    node = knowledge_graph.get_knowledge_node(uid, entity_id, **budget_kwargs) or {}
     seen = set()
     while node.get('redirect_entity_id'):
         if entity_id in seen or len(seen) >= 8:
             raise store.ReviewStale('Entity redirect cycle')
         seen.add(entity_id)
         entity_id = _id(node['redirect_entity_id'])
-        node = knowledge_graph.get_knowledge_node(uid, entity_id) or {}
+        node = knowledge_graph.get_knowledge_node(uid, entity_id, **budget_kwargs) or {}
     if entity_id.startswith('person:'):
-        person = users.get_person(uid, entity_id.removeprefix('person:'))
+        person = users.get_person(uid, entity_id.removeprefix('person:'), **budget_kwargs)
         if not person:
             raise store.ReviewNotFound('Person not found')
         return dict(
@@ -51,11 +68,14 @@ def resolve_entity(uid: str, entity_id: str) -> dict:
             subtitle=person.get('subtitle') or person.get('role'),
             organization_id=person.get('organization_id') or node.get('organization_id'),
         )
-    workstream = store.user(uid).collection('workstreams').document(entity_id).get().to_dict()
+    workstream = budgeted_document_get(store.user(uid).collection('workstreams').document(entity_id), budget).to_dict()
     if workstream and workstream.get('status') not in {'deleted', 'cancelled'}:
         from database.task_intelligence_control import get_task_workflow_control
 
-        if workstream.get('account_generation', 0) != get_task_workflow_control(uid).account_generation:
+        if (
+            workstream.get('account_generation', 0)
+            != get_task_workflow_control(uid, **budget_kwargs).account_generation
+        ):
             raise store.ReviewNotFound('Project generation changed')
         return dict(
             node,
@@ -188,9 +208,11 @@ def _title(conversation: dict) -> str:
     return conversation.get('user_title') or (conversation.get('structured') or {}).get('title') or ''
 
 
+@transcript_multipart.bounded_read_attempt
 def _entity_page_conversation_page(uid: str) -> dict[str, dict]:
-    """Read one bounded, lean conversation page without photo or transcript hydration."""
+    """Read a bounded page with speech for speaker links and without photos."""
     fields = [
+        'recording',
         'created_at',
         'started_at',
         'finished_at',
@@ -245,7 +267,7 @@ def _entity_ids_for_conversation(uid: str, conversation: dict, *, graph_citation
 
 
 def conversation_entities(uid: str, conversation_id: str) -> list[EntityRef]:
-    conversation = conversations.get_conversation(uid, _id(conversation_id))
+    conversation = read_product_conversation(conversations.get_conversation, uid, _id(conversation_id))
     if not conversation or not conversations.is_visible_conversation(conversation):
         raise store.ReviewNotFound('Conversation not found')
     refs = {}
@@ -256,6 +278,30 @@ def conversation_entities(uid: str, conversation_id: str) -> list[EntityRef]:
             continue
         refs[ref.entity_id] = ref
     return sorted(refs.values(), key=lambda ref: (ref.type == 'person', ref.name.casefold(), ref.entity_id))[:4]
+
+
+def _pending_identity_question(uid: str, identities: list[str]) -> ReviewItem | None:
+    from utils.review import dream_visible
+
+    if not store.remaining_today(uid):
+        return None
+    show_dream = None
+    for proposal in store.list_proposals(uid):
+        if proposal['item']['kind'] != 'same_person':
+            continue
+        item = ReviewItem.model_validate(proposal['item'])
+        if not item.same_person or not {item.same_person.left.entity_id, item.same_person.right.entity_id}.intersection(
+            identities
+        ):
+            continue
+        if store.proposal_record_is_dream_origin(uid, proposal):
+            if show_dream is None:
+                show_dream = dream_visible(uid)
+            if not show_dream:
+                continue
+        if store.offer_item(uid, item, proposal.get('source', {}), proposal['evidence_version']):
+            return item
+    return None
 
 
 def get_entity_page(uid: str, entity_id: str) -> EntityPage:
@@ -342,17 +388,7 @@ def get_entity_page(uid: str, entity_id: str) -> EntityPage:
                     duration_seconds=max(0, int((end - start).total_seconds())),
                 )
             )
-    pending = None
-    for proposal in store.list_proposals(uid):
-        if proposal['item']['kind'] == 'agent_proposal':
-            continue
-        item = ReviewItem.model_validate(proposal['item'])
-        if item.same_person and {item.same_person.left.entity_id, item.same_person.right.entity_id}.intersection(
-            identities
-        ):
-            if store.offer_item(uid, item, {}, proposal['evidence_version']):
-                pending = item
-                break
+    pending = _pending_identity_question(uid, identities)
     return EntityPage(
         entity_id=entity_id,
         type=node['type'],
@@ -385,27 +421,62 @@ def write_entity_summary(uid: str, entity_id: str, summary: str, *, updated_at: 
 def save_user_fact(
     uid: str, entity_id: str, text: str, *, action_id: str | None = None, predicate: str | None = None
 ) -> str:
-    """Canonical direct-user append, authority 600; never a legacy projection write."""
-    from models.product_memory import LedgerWriteReason, MemorySubjectScope
-    from utils.memory.canonical_memory_adapter import mint_direct_user_write_authority
-    from utils.memory.knowledge_ledger import LedgerProvenance, save_fact
-
+    """Append a private user assertion through the owner's admitted canonical writer."""
+    client = store.client()
+    mode = ensure_canonical_apply_control_state(uid, db_client=client).writer_mode
+    provenance = LedgerProvenance(
+        source_id=entity_id, source_type='explicit_user_statement', action_id=action_id or uuid4().hex
+    )
+    if mode == WriterMode.compatibility:
+        # An initial append has no superseded row. Apply classifies it by schema
+        # even with direct-user authority, so keep this payload free of ledger fields.
+        payload = required_processing_payload(
+            {
+                'id': extraction_memory_id(
+                    uid=uid, source_id=provenance.action_id, content=text, subject_entity_id=entity_id
+                ),
+                'content': text,
+                'manually_added': True,
+                'visibility': 'private',
+                'subject_scope': MemorySubjectScope.third_party.value,
+                'subject_entity_id': entity_id,
+                'predicate': predicate,
+                'evidence': [
+                    {
+                        'evidence_id': evidence_id_for_ledger_provenance(uid, provenance),
+                        'source_id': provenance.source_id,
+                        'source_type': provenance.source_type,
+                    }
+                ],
+            },
+            source_surface='entity_correction',
+        )
+        return write_canonical_external_memory(uid, payload, db_client=client)
+    if mode != WriterMode.ledger:
+        raise WriterAdmissionError('No entity fact writer is admitted')
     return save_fact(
         uid,
         text,
-        provenance=LedgerProvenance(
-            source_id=entity_id, source_type='explicit_user_statement', action_id=action_id or uuid4().hex
-        ),
+        provenance=provenance,
         write_reason=LedgerWriteReason.direct_user_statement,
         subject_entity_id=entity_id,
         subject_scope=MemorySubjectScope.third_party,
         predicate=predicate,
         user_asserted=True,
-        db_client=store.client(),
+        db_client=client,
         _direct_user_authority=mint_direct_user_write_authority(),
     )
 
 
 def correct_entity(uid: str, entity_id: str, text: str) -> None:
     node = resolve_entity(uid, entity_id)
-    save_user_fact(uid, node['entity_id'], text)
+    try:
+        save_user_fact(uid, node['entity_id'], text)
+    except RuntimeError as exc:
+        # A mode change after planning is returned by apply as invalid_patch.
+        # The adapter only preserves its admission reason in the exception text.
+        if str(exc).startswith(f'canonical write failed: {ApplyStatus.invalid_patch} (') and (
+            ' writer is not admitted while writer mode is ' in str(exc)
+        ):
+            raise WriterAdmissionError('Entity fact writer admission changed') from exc
+        raise

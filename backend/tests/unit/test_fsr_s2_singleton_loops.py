@@ -485,6 +485,11 @@ def _main_loop_functions():
         '_drain_stale_processing_conversations',
         '_drain_stale_in_progress_conversations',
         '_drain_abandoned_byok_finalization_jobs',
+        '_drain_conversation_batch_purges',
+        '_reconcile_batch_erasure',
+        '_conversation_batch_purge_reconcile_interval_seconds',
+        '_periodic_conversation_batch_purge_reconcile',
+        '_periodic_go_paid_release_reconcile',
     }
     module = ast.Module(
         body=[
@@ -498,8 +503,11 @@ def _main_loop_functions():
         'os': os,
         'asyncio': asyncio,
         'db_executor': None,
+        'erasure_executor': None,
         'logger': logging.getLogger('fsr_s2'),
         'quiet_finalization_enabled': quiet_finalization_enabled,
+        'is_conversation_batch_purge_dispatch_configured': lambda: True,
+        'go_paid_release': SimpleNamespace(RECONCILE_INTERVAL_SECONDS=60),
     }
     exec(compile(module, 'main_loop_functions', 'exec'), namespace)
     return namespace
@@ -511,6 +519,7 @@ def test_real_startup_and_periodic_bodies_are_leased_and_attributed(fleet, monke
 
     namespace = _main_loop_functions()
     calls = []
+    namespace['reconcile_batch_privacy_late_sweeps'] = lambda: calls.append(('late_sweeps', current_read_origin()))
     replicas = [{}, {}]
     current = [0]
 
@@ -522,7 +531,13 @@ def test_real_startup_and_periodic_bodies_are_leased_and_attributed(fleet, monke
     for loop in loops:
         namespace[loop] = lambda loop=loop: calls.append((loop, current_read_origin())) or {}
 
-    async def run_blocking(_, callback, *args):
+    namespace['db_executor'] = object()
+    namespace['erasure_executor'] = object()
+    executions = {}
+
+    async def run_blocking(executor, callback, *args):
+        if callback is namespace['_run_fsr_loop']:
+            executions[args[0]] = executor
         return callback(*args)
 
     namespace['run_blocking'] = run_blocking
@@ -544,6 +559,8 @@ def test_real_startup_and_periodic_bodies_are_leased_and_attributed(fleet, monke
             for function in (
                 '_periodic_deletion_wipe_reconcile',
                 '_periodic_listen_finalization_reconcile',
+                '_periodic_conversation_batch_purge_reconcile',
+                '_periodic_go_paid_release_reconcile',
                 '_periodic_durable_queue_age_publish',
             ):
                 sleep_calls[0] = int(function == '_periodic_durable_queue_age_publish')
@@ -556,12 +573,21 @@ def test_real_startup_and_periodic_bodies_are_leased_and_attributed(fleet, monke
                 '_drain_stale_processing_conversations',
                 '_drain_stale_in_progress_conversations',
                 '_drain_abandoned_byok_finalization_jobs',
+                '_drain_conversation_batch_purges',
             ):
                 namespace[function]()
-    expected = set(loops if periodic else loops[:-1])
+    late_sweeps = [origin for name, origin in calls if name == 'late_sweeps']
+    assert late_sweeps == ['job:reconcile_conversation_batch_purges']
+    calls = [(name, origin) for name, origin in calls if name != 'late_sweeps']
+    # Paid releases have no startup drain: their loop starts only where workerd is configured.
+    expected = set(loops if periodic else loops[:-1]) - (set() if periodic else {'reconcile_go_paid_releases'})
     assert {name for name, _ in calls} == expected
     assert len(calls) == len(expected)
     assert all(origin == f'job:{name}' for name, origin in calls)
+    if periodic:
+        for name in expected - {'reconcile_conversation_batch_purges'}:
+            assert executions[name] is namespace['db_executor'], name
+        assert executions['reconcile_conversation_batch_purges'] is namespace['erasure_executor']
 
 
 def test_cadence_defaults_overrides_and_ttl_floor(monkeypatch):

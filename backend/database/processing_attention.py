@@ -3,21 +3,94 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from itertools import islice
+from typing import Any, Callable
+
+from config.home import home_failure_age_cutoff_enabled, home_failure_age_cutoff_seconds, home_step_projection_enabled
+from utils.conversations import home_step
+from utils.conversations.home_step import HomeProcessingAgeReason
 
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from utils.conversations import phase_shadow
 
-from database._client import db, run_transactional
+from database._client import db, get_firestore_client, run_transactional
+from database import summary_auto_retry_arm
 
 LIMIT = 100
+SIZE_QUARANTINE = 'v3_size_quarantine'
+# Expiry cleanup runs inside the read path, so each query is bounded to
+# SCAN_LIMIT rows. A full read pages internally on the last scanned document,
+# not the last returned one, so filtering cannot truncate the active set.
+SCAN_LIMIT = 500
+NON_RETRYABLE_ITEM_TTL = timedelta(days=7)
+PERMANENTLY_NON_RETRYABLE_FAILURE_CODES = frozenset({'recovery_structure_unavailable'})
 
 
-def items_ref(uid: str) -> Any:
-    return db.collection('users').document(uid).collection('processing_attention_items')
+def non_retryable_expiry_enabled() -> bool:
+    return os.getenv('PROCESSING_ATTENTION_NON_RETRYABLE_EXPIRY_ENABLED', 'true').strip().lower() != 'false'
+
+
+def _utc(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def expired_non_retryable(item: dict[str, Any], now: datetime) -> bool:
+    created_at = _utc(item.get('created_at'))
+    if created_at is None:
+        return False
+    return (
+        item.get('failure_code') in PERMANENTLY_NON_RETRYABLE_FAILURE_CODES
+        and not item.get('retryable')
+        and item.get('retry', {}).get('state') != 'in_progress'
+        and created_at <= now - NON_RETRYABLE_ITEM_TTL
+    )
+
+
+def expire_in_transaction(transaction: Any, observed: Any, now: datetime) -> bool:
+    """Expire only the exact observed version; retries and deletes win over a stale poll."""
+    current = observed.reference.get(transaction=transaction)
+    item = current.to_dict() or {}
+    if (
+        not current.exists
+        or item != observed.to_dict()
+        or getattr(current, 'update_time', None) != getattr(observed, 'update_time', None)
+        or not item.get('active')
+        or not expired_non_retryable(item, now)
+    ):
+        return False
+    claim_ref = (
+        observed.reference.parent.parent.collection('conversations')
+        .document(item['conversation_id'])
+        .collection('processing_retry_claims')
+        .document(claim_id(item['conversation_id'], item['generation']))
+    )
+    operation = claim_ref.get(transaction=transaction).to_dict() or {}
+    if operation.get('state') == 'in_progress' or (
+        operation.get('state') == 'failed' and item.get('retry', {}).get('state') == 'failed'
+    ):
+        return False
+    transaction.update(observed.reference, {'active': False, 'expired_at': now, 'expiry_reason': 'non_retryable_ttl'})
+    return True
+
+
+def items_ref(uid: str, *, firestore_client: Any | None = None) -> Any:
+    return (
+        (firestore_client or get_firestore_client())
+        .collection('users')
+        .document(uid)
+        .collection('processing_attention_items')
+    )
 
 
 def generation(row: dict[str, Any]) -> str:
@@ -51,6 +124,16 @@ def create_in_transaction(
     snapshot = ref.get(transaction=transaction)
     if snapshot.exists:
         return
+    retryable = bool(updates.get('summary_retryable'))
+    if retryable and failure_code not in PERMANENTLY_NON_RETRYABLE_FAILURE_CODES:
+        summary_auto_retry_arm.arm_in_transaction(
+            transaction,
+            conversation_ref.parent.parent,
+            conversation_ref.id,
+            source=summary_auto_retry_arm.SOURCE_DEAD_LETTER,
+            now=now,
+            attention_item_id=ref.id,
+        )
     transaction.set(
         ref,
         {
@@ -61,13 +144,44 @@ def create_in_transaction(
             'title': None,
             **timing(row),
             'failure_code': failure_code,
-            'retryable': bool(updates.get('summary_retryable')),
+            'retryable': retryable,
             'created_at': now,
             'seen': False,
             'active': True,
             'retry': {'state': 'none', 'operation_id': None},
         },
     )
+
+
+def record_size_quarantine(transaction, owner_ref, recording_ids, now):
+    """One owner-only disposition per source. A repeat park preserves seen and dismissed items."""
+    items = owner_ref.collection('processing_attention_items')
+    pending = []
+    for rid in recording_ids:
+        ref = items.document('v3-size:' + hashlib.sha256(rid.encode()).hexdigest())
+        prior = ref.get(transaction=transaction).to_dict() or {}
+        if not prior.get('active') and not prior.get('dismissed'):
+            pending.append((rid, ref))
+    for rid, ref in pending:
+        transaction.set(
+            ref,
+            {
+                'id': ref.id,
+                'kind': 'conversation_summary_failed',
+                'conversation_id': rid,
+                # Older readers require these fields. This generation can never match a summary claim.
+                'generation': SIZE_QUARANTINE,
+                'title': None,
+                'started_at': None,
+                'duration_seconds': 0,
+                'failure_code': SIZE_QUARANTINE,
+                'retryable': False,
+                'created_at': now,
+                'seen': False,
+                'active': True,
+                'retry': {'state': 'none', 'operation_id': None},
+            },
+        )
 
 
 def unresolved(row: dict[str, Any] | None) -> bool:
@@ -78,31 +192,88 @@ def unresolved(row: dict[str, Any] | None) -> bool:
     return not bool(structured.get('overview'))
 
 
-def list_items(uid: str, limit: int | None = None) -> list[dict[str, Any]]:
+def _scan_pages(uid: str, start_after: Any | None, *, firestore_client: Any | None = None):
+    """Yield active items in bounded pages, advancing on the last scanned document."""
+    cursor = start_after
+    while True:
+        query = items_ref(uid, firestore_client=firestore_client).where(filter=FieldFilter('active', '==', True))
+        if cursor is not None:
+            query = query.start_after(cursor)
+        query = query.limit(SCAN_LIMIT)
+        page = list(query.stream())
+        yield from page
+        if len(page) < SCAN_LIMIT:
+            return
+        cursor = page[-1]
+
+
+def list_items(
+    uid: str,
+    limit: int | None = None,
+    start_after: Any | None = None,
+    *,
+    firestore_client: Any | None = None,
+    scan_limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Active items. Badge reads bound scanned candidates separately from returned items."""
+    if limit is not None and limit <= 0:
+        return []
+    client = firestore_client or get_firestore_client()
     result: list[dict[str, Any]] = []
-    query = items_ref(uid).where(filter=FieldFilter('active', '==', True))
-    if limit is not None:
-        query = query.limit(limit)
-    for snapshot in query.stream():
+    expiry_enabled = non_retryable_expiry_enabled()
+    now = now_utc()
+    cutoff = home_failure_age_cutoff_seconds() if home_failure_age_cutoff_enabled() else None
+    candidates = _scan_pages(uid, start_after, firestore_client=client)
+    for snapshot in islice(candidates, scan_limit):
         item = snapshot.to_dict() or {}
-        conv = db.collection('users').document(uid).collection('conversations').document(item['conversation_id']).get()
+        conv_ref = (
+            client.collection('users').document(uid).collection('conversations').document(item['conversation_id'])
+        )
+        if item.get('failure_code') == SIZE_QUARANTINE:
+            # Raw recordings are private sources. Only read timing and the outstanding obligation.
+            fields = ['v3_pending', 'deleted', 'is_deleted', 'started_at', 'finished_at', 'created_at']
+            source = conv_ref.get(field_paths=fields).to_dict() or {}
+            if not source.get('v3_pending') or source.get('deleted') or source.get('is_deleted'):
+                snapshot.reference.update({'active': False, 'resolved_at': now})
+                continue
+            item.pop('generation', None)
+            item.pop('active', None)
+            result.append({**item, **timing(source), 'title': None})
+            if limit is not None and len(result) >= limit:
+                return result
+            continue
+        conv = conv_ref.get()
         row = conv.to_dict() if conv.exists else None
         if not unresolved(row):
             snapshot.reference.update({'active': False, 'resolved_at': datetime.now(timezone.utc)})
             continue
-        claim_ref = conv.reference.collection('processing_retry_claims').document(
+        claim_ref = conv_ref.collection('processing_retry_claims').document(
             claim_id(item['conversation_id'], item['generation'])
         )
         claim_snapshot = claim_ref.get()
-        if claim_snapshot.exists:
-            operation = claim_snapshot.to_dict() or {}
+        operation = (claim_snapshot.to_dict() or {}) if claim_snapshot.exists else {}
+        if operation:
             if operation['state'] == 'failed' and item.get('retry', {}).get('state') == 'failed':
                 item['retryable'] = True  # Repair items made permanently non-retryable by the old ledger.
             item['retry'] = {'state': operation['state'], 'operation_id': operation['operation_id']}
+        if expiry_enabled and expired_non_retryable(item, now):
+            if run_transactional(client, firestore.transactional(expire_in_transaction), snapshot, now):
+                continue
+        if cutoff and (item.get('retry') or {}).get('state') != 'in_progress':
+            moments = (
+                _utc(item.get('created_at')),
+                _utc(operation.get('completed_at')),
+                _utc(operation.get('created_at')),
+            )
+            last_failure = max((moment for moment in moments if moment is not None), default=None)
+            if last_failure and (now - last_failure).total_seconds() >= cutoff:
+                home_step.PROCESSING_AGE_TOTAL.labels(reason=HomeProcessingAgeReason.AGED_UNRESOLVED).inc()
         item['title'] = (row or {}).get('user_title') or ((row or {}).get('structured') or {}).get('title')
         item.pop('generation', None)
         item.pop('active', None)
         result.append(item)
+        if limit is not None and len(result) >= limit:
+            return result
     return result
 
 
@@ -314,29 +485,90 @@ def finish(uid: str, operation: dict[str, Any], state: str, attention_id: str | 
     )
 
 
-def pending_conversations(uid: str) -> list[dict[str, Any]]:
+def pending_conversations(uid: str, *, exclude: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
+    """Filter-independent pending Home rows, without deciding the viewer's local day.
+
+    Single-field indexes bound each candidate page; no account-history scan.
+    Debt timestamps are cleared by successful summary processing. Supplemental
+    captures use Home classification; its deadline never completes a stored job.
+    """
     collection = db.collection('users').document(uid).collection('conversations')
-    rows = collection.where(filter=FieldFilter('status', '==', 'processing')).limit(LIMIT).stream()
+    today_only = home_step_projection_enabled()
+    filters = (
+        [FieldFilter('status', 'in', ['processing', 'merging'])]
+        if today_only
+        else [FieldFilter('status', '==', 'processing')]
+    )
+    if today_only:
+        filters.extend(
+            [
+                FieldFilter('home_transcription_deadline_at', '>', now_utc()),
+                FieldFilter('summary_due_at', '>', 0),
+            ]
+        )
     result = []
-    for snapshot in rows:
-        row = snapshot.to_dict() or {}
-        excluded = (
-            row.get('deleted')
-            or row.get('is_deleted')
-            or row.get('discarded')
-            or row.get('finalization_status') in {'dead_letter', 'completed'}
-        )
-        phase_shadow.observe('processing_attention', row, not excluded)
-        if excluded:
-            continue
-        result.append(
-            {
-                'id': 'conv:' + snapshot.id,
-                'kind': 'conversation',
-                'state': 'queued' if row.get('finalization_status') == 'queued' else 'summarizing',
-                'conversation_ids': [snapshot.id],
-                **timing(row),
-                'updated_at': row.get('updated_at') or row.get('processing_admitted_at') or row.get('created_at'),
-            }
-        )
+    seen: set[str] = set()
+    for candidate_filter in filters:
+        query = collection.where(filter=candidate_filter).limit(LIMIT)
+        while True:
+            page = list(query.stream())
+            owned_excluded = False
+            stored_excluded = False
+            for snapshot in page:
+                if snapshot.id in seen:
+                    continue
+                seen.add(snapshot.id)
+                row = snapshot.to_dict() or {}
+                excluded = bool(
+                    row.get('deleted')
+                    or row.get('is_deleted')
+                    or row.get('discarded')
+                    or row.get('finalization_status') == 'dead_letter'
+                    or (
+                        row.get('status') in {'processing', 'merging'} and row.get('finalization_status') == 'completed'
+                    )
+                )
+                step = home_step.classify(row) if today_only and not excluded else None
+                # Home's age bound is presentation, not job completion. Preserve
+                # the existing pending-work consumers until the job is terminal.
+                stored_pending = row.get('status') in {'processing', 'merging'} and row.get(
+                    'finalization_status'
+                ) not in {'dead_letter', 'completed'}
+                excluded = excluded or (
+                    not stored_pending and step not in {home_step.TRANSCRIBING, home_step.WRITING_NOTES}
+                    if today_only
+                    else row.get('finalization_status') in {'dead_letter', 'completed'}
+                )
+                phase_shadow.observe('processing_attention', row, not excluded)
+                if excluded:
+                    if stored_pending or row.get('status') in {'processing', 'merging'}:
+                        stored_excluded = True
+                    continue
+                if exclude is not None and exclude(dict(row, id=snapshot.id)):
+                    owned_excluded = True
+                    continue
+                result.append(
+                    {
+                        'id': 'conv:' + snapshot.id,
+                        'kind': 'conversation',
+                        **({'home_step': step} if today_only and step is not None else {}),
+                        'state': (
+                            'transcribing'
+                            if step == home_step.TRANSCRIBING
+                            else ('queued' if row.get('finalization_status') == 'queued' else 'summarizing')
+                        ),
+                        'conversation_ids': [snapshot.id],
+                        **timing(row),
+                        'updated_at': row.get('updated_at')
+                        or row.get('processing_admitted_at')
+                        or row.get('created_at'),
+                    }
+                )
+            if len(result) >= LIMIT:
+                return result[:LIMIT]
+            # Keep the existing owner-gap pagination, but never page through
+            # history just because stale candidates failed Home classification.
+            if len(page) < LIMIT or not (owned_excluded or stored_excluded):
+                break
+            query = query.start_after(page[-1])
     return result

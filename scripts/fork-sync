@@ -96,7 +96,7 @@ check_charts() {
     if ! out=$(helm template fork-check "$(dirname "$f")" -f "$f" --set image.tag=check 2>&1); then
       echo "FAIL helm cannot render $f: $(echo "$out" | tail -1)"; bad=1; continue
     fi
-    if echo "$out" | grep -qE '^apiVersion: .*(googleapis\.com|cloud\.google\.com|gke\.io)'; then
+    if grep -qE '^apiVersion: .*(googleapis\.com|cloud\.google\.com|gke\.io)' <<< "$out"; then
       echo "FAIL $f renders GKE-only objects:"
       echo "$out" | grep -A1 -E '^apiVersion: .*(googleapis\.com|cloud\.google\.com|gke\.io)' | grep '^kind:' | sort -u | sed 's/^/       /'
       echo "     fix: turn them off in $f (for example podMonitoring.enabled: false)"
@@ -206,7 +206,9 @@ At the end, print one short line per file: what you chose and why." || true ;;
 # The commit hook refuses firmware C files unless clang-format 18 is on PATH.
 # Install it once, with uv, in the shared git dir.
 ensure_clang_format() {
-  git diff --cached --name-only | grep -qE '^omi/firmware/.*\.(c|h|cpp)$' || return 0
+  # Not `| grep -q`: with pipefail, grep -q closes the pipe early on a long list,
+  # git gets SIGPIPE, and the check reads as "no firmware files".
+  [ -n "$(git diff --cached --name-only | grep -E '^omi/firmware/.*\.(c|h|cpp)$')" ] || return 0
   clang-format --version 2>/dev/null | grep -q 'version 18\.' && return 0
   local dir
   dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)/fork-sync-tools/clang-format-18"

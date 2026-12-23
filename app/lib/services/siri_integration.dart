@@ -6,13 +6,15 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:omi/utils/conversations/conversation_title.dart';
 import 'package:omi/app_globals.dart';
 import 'package:omi/pages/home/home_navigation.dart';
+import 'package:omi/pages/home/widgets/phone_mic_sheet.dart';
+import 'package:omi/services/audio_sources/microphone_access.dart';
 import 'package:omi/providers/action_items_provider.dart';
 import 'package:omi/providers/memories_provider.dart';
 import 'package:omi/providers/capture_provider.dart';
+import 'package:omi/services/capture/capture_mute_source.dart';
 import 'package:omi/providers/device_provider.dart';
 import 'package:omi/backend/schema/action_item.dart';
 import 'package:omi/backend/schema/conversation.dart';
@@ -32,12 +34,8 @@ import 'package:omi/utils/platform/platform_manager.dart';
 /// Start/Stop actions. Production resolves these callbacks from CaptureProvider.
 typedef SiriListeningCapture = ({
   Future<void> Function() start,
-  Future<bool> Function() stop,
-  String? Function() source,
-  bool Function() deviceConnected,
-  bool Function() phoneBatchRecording,
-  bool Function() deviceBatchRecording,
-  bool Function() phonePaused,
+  Future<void> Function() stop,
+  bool Function() listening,
 });
 
 typedef SiriMemoryPageFetcher = Future<GetMemoriesResult> Function(
@@ -879,11 +877,7 @@ class SiriIntegration extends SiriEventsApi {
       for (var page = 0; page < maxPages; page++) {
         final result =
             await (_testMemoryPageFetcher?.call(limit: limit, offset: cursor == null ? offset : 0, cursor: cursor) ??
-                    getMemoriesResult(
-                      limit: limit,
-                      offset: cursor == null ? offset : 0,
-                      cursor: cursor,
-                    ))
+                    getMemoriesResult(limit: limit, offset: cursor == null ? offset : 0, cursor: cursor))
                 .timeout(const Duration(seconds: 10));
         if (_uid != uid || _accountGeneration != generation) return;
         if (!result.ok || result.truncated) break;
@@ -1053,6 +1047,10 @@ class SiriIntegration extends SiriEventsApi {
 
   @override
   Future<void> setListening(bool enabled) async {
+    // A cold start reaches this before the app is up; the record button exists once Home does.
+    if (enabled && _testListeningCapture == null && !await HomeNavigation.whenMounted()) {
+      throw StateError('Omi is not ready');
+    }
     final capture = _testListeningCapture ??
         (() {
           final context = globalNavigatorKey.currentContext;
@@ -1061,45 +1059,37 @@ class SiriIntegration extends SiriEventsApi {
           final device = context.read<DeviceProvider>();
           return (
             start: () async {
-              await provider.streamRecording();
+              if (provider.liveCaptureSource == null) {
+                if (device.isConnected) {
+                  await provider.streamDeviceRecording(device: device.capabilityNormalizedDevice);
+                } else {
+                  // The record button's own start. Where the button is hidden, the pill asks for a device.
+                  if (!provider.canStartPhoneMic) {
+                    throw PlatformException(
+                        code: 'device_required', message: 'Connect an Omi device to record conversations.');
+                  }
+                  final error = await startPhoneMicFrom(context);
+                  if (error is MicrophonePermissionDenied) throw PlatformException(code: 'mic_permission_denied');
+                  if (error != null) throw error;
+                }
+              }
+              if (provider.isPaused) await provider.resumeDeviceRecording(source: CaptureMuteSource.siri);
             },
-            stop: () => provider.stopStreamRecording(),
-            source: () => provider.liveCaptureSource,
-            deviceConnected: () => device.isConnected,
-            phoneBatchRecording: () => provider.isPhoneMicBatchRecording,
-            deviceBatchRecording: () => provider.isPendantBatchRecording,
-            phonePaused: () =>
-                provider.isPhoneMicPaused || (provider.liveCaptureSource == 'phone' && provider.isPaused),
+            stop: () => provider.pauseCapture(source: CaptureMuteSource.siri),
+            listening: () =>
+                !provider.isPaused &&
+                (provider.liveCaptureSource != null ||
+                    provider.isPendantBatchRecording ||
+                    (!enabled && provider.isPendantAwaitingReconnect)),
           );
         })();
     if (enabled) {
-      if (capture.deviceConnected() &&
-          (capture.deviceBatchRecording() || (capture.source() != null && capture.source() != 'phone'))) {
-        throw PlatformException(
-          code: 'device_already_listening',
-          message: 'Omi is already listening from your device.',
-        );
-      }
-      if ((capture.source() == 'phone' || capture.phoneBatchRecording()) && capture.phonePaused()) {
-        throw PlatformException(code: 'capture_paused', message: 'Omi is paused. Open Omi to resume.');
-      }
-      if (capture.source() == 'phone' || capture.phoneBatchRecording()) return;
-      try {
+      if (!capture.listening()) {
         await capture.start();
-      } catch (_) {
-        if (_testListeningCapture == null) {
-          final status = await Permission.microphone.status;
-          if (status.isDenied || status.isPermanentlyDenied || status.isRestricted) {
-            throw PlatformException(code: 'mic_permission_denied', message: 'Allow microphone access in Omi first.');
-          }
-        }
-        rethrow;
+        if (!capture.listening()) throw PlatformException(code: 'recording_off');
       }
-    } else {
-      if (capture.source() != 'phone' && !capture.phoneBatchRecording()) {
-        throw PlatformException(code: 'nothing_to_stop', message: "Omi isn't listening right now.");
-      }
-      if (!await capture.stop()) throw StateError('Phone conversation capture did not stop');
+    } else if (capture.listening()) {
+      await capture.stop();
     }
   }
 
