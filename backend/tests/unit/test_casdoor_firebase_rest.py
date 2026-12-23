@@ -36,10 +36,8 @@ def client():
     app.include_router(casdoor_auth.router)
     app.include_router(casdoor_auth.firebase_rest_router)
     with patch.object(casdoor_auth, "set_auth_code", lambda k, v, ttl: store.__setitem__(k, v)), patch.object(
-        casdoor_auth, "get_auth_code", lambda k: store.get(k)
-    ), patch.object(casdoor_auth, "delete_auth_code", lambda k: store.pop(k, None)), patch.object(
-        casdoor_auth.firebase_auth, "verify_id_token", lambda t: dict(CLAIMS)
-    ):
+        casdoor_auth, "consume_auth_code", lambda k: store.pop(k, None)
+    ), patch.object(casdoor_auth.firebase_auth, "verify_id_token", lambda t: dict(CLAIMS)):
         yield TestClient(app), store
 
 

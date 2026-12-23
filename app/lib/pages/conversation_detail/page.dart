@@ -45,7 +45,6 @@ import 'package:omi/pages/paywall/value_moment_paywall.dart';
 import 'package:omi/providers/connectivity_provider.dart';
 import 'package:omi/providers/conversation_provider.dart';
 import 'package:omi/providers/integration_provider.dart';
-import 'package:omi/providers/capture_provider.dart';
 import 'package:omi/selfhosted/playback_capture_pause.dart'; // [fork]
 import 'package:omi/providers/usage_provider.dart';
 import 'package:omi/pages/settings/integrations_page.dart' show IntegrationApp, IntegrationsPage;

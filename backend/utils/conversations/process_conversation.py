@@ -3744,6 +3744,8 @@ def retrieve_in_progress_conversation(uid: str) -> Optional[Dict[str, Any]]:
 # never took part in. utils/conversations/owner_memory_gate.py holds the rule;
 # extract_memories looks _extract_memories_inner up at call time, so rebinding
 # it here gates every eager memory pass.
+import random as _random
+
 from utils.conversations import owner_memory_gate as _owner_memory_gate
 
 _upstream_extract_memories_inner = _extract_memories_inner
@@ -3800,5 +3802,5 @@ def _get_structured(uid: str, language_code: str, conversation: Any, *args: Any,
             observer = kwargs.get('relevance_observer')
             if observer is not None:
                 observer(RelevanceDecision('discard', 'rule', presence.reason, trigger))
-            return Structured(emoji=random.choice(['🧠', '🎉'])), True
+            return Structured(emoji=_random.choice(['🧠', '🎉'])), True
     return _upstream_get_structured(uid, language_code, conversation, *args, **kwargs)

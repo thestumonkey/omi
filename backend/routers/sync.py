@@ -2767,54 +2767,10 @@ async def run_batch_census(_retry_count: int = Depends(verify_cloud_tasks_oidc),
     return JSONResponse(status_code=200, content=await batch_census.snapshot())
 
 
-# ── [fork-only] self-hosted: no Cloud Tasks queue for backfill ────────────────
-# Upstream runs "backfill" uploads (older recordings, or recordings without a
-# device capture proof, which is every pendant recording from the iOS app) only
-# on a dedicated Cloud Tasks queue, and answers 503 without one. A self-hosted
-# server has no such queue, so with SELF_HOSTED set and inline dispatch those
-# uploads take the fresh lane and are processed in the request, like any other.
+# ── [fork-only] self-hosted: process uploads in this process ──────────────────
+# Upstream's upload route needs its batch pipeline (GPU workers and Cloud Tasks) and
+# answers 409 without it. routers/selfhosted_sync.py serves the same two paths instead.
 if os.getenv('SELF_HOSTED', '').strip().lower() in ('1', 'true', 'yes', 'on'):
-    import dataclasses as _dataclasses
+    from routers.selfhosted_sync import replace_upload_routes
 
-    from utils.cloud_tasks import is_cloud_tasks_dispatch_enabled as _cloud_tasks_enabled
-
-    _upstream_classify_sync_lane = classify_sync_lane
-
-    def classify_sync_lane(filenames, *, client_device_id, **kwargs):  # noqa: F811
-        decision = _upstream_classify_sync_lane(filenames, client_device_id=client_device_id, **kwargs)
-        if decision.lane == SyncLane.BACKFILL and not _cloud_tasks_enabled():
-            return _dataclasses.replace(decision, lane=SyncLane.FRESH)
-        return decision
-
-
-# ── [fork-only] self-hosted: one bad file name must not refuse the whole batch ─
-# A pendant with a bad clock can name a file with a time far in the future.
-# Upstream refuses the whole batch for it, and the app then marks every
-# recording in it as permanently rejected. Here only those files are left out;
-# the batch is still refused when no file has a valid timestamp.
-if os.getenv('SELF_HOSTED', '').strip().lower() in ('1', 'true', 'yes', 'on'):
-    from utils.request_validation import parse_sync_filename_timestamp as _parse_sync_filename_timestamp
-
-    _upstream_retrieve_file_paths_v2 = _retrieve_file_paths_v2
-
-    def _has_valid_timestamp(filename) -> bool:
-        if not filename or not filename.endswith('.bin') or '_' not in filename:
-            return True  # Not a timestamp problem: upstream answers 400 for it.
-        try:
-            # Upstream's admission check: malformed or too far in the future.
-            # Reset-clock (pre-2024) names pass; upstream clamps them itself.
-            _parse_sync_filename_timestamp(filename)
-        except ValueError:
-            return False
-        return True
-
-    def _retrieve_file_paths_v2(files, uid, job_id, **kwargs):  # noqa: F811
-        valid = [file for file in files if _has_valid_timestamp(file.filename)]
-        if valid and len(valid) < len(files):
-            logger.warning(
-                'event=sync_invalid_timestamp_files outcome=skipped skipped=%d kept=%d',
-                len(files) - len(valid),
-                len(valid),
-            )
-            return _upstream_retrieve_file_paths_v2(valid, uid, job_id, **kwargs)
-        return _upstream_retrieve_file_paths_v2(files, uid, job_id, **kwargs)
+    replace_upload_routes(router)

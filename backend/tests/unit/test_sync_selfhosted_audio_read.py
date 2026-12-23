@@ -3,8 +3,7 @@
 Signed URLs carry MinIO's tailnet name, which pods cannot resolve, so the
 network download failed and synced recordings lost speaker matching and audio.
 
-Runs in a subprocess: the seam is chosen at import time from SELF_HOSTED, and
-reloading utils.sync.pipeline in-process would break other tests' references.
+Runs in a subprocess, because the storage addresses are read from env at import.
 """
 
 import os
@@ -15,7 +14,7 @@ from pathlib import Path
 BACKEND = Path(__file__).resolve().parents[2]
 PROBE = """
 from unittest.mock import MagicMock, patch
-import utils.sync.pipeline as p
+import utils.sync.selfhosted_pipeline as p
 body = MagicMock(); body.read.return_value = b'RIFFwav'
 s3 = MagicMock(); s3.get_object.return_value = {'Body': body}
 fetched = []
@@ -55,8 +54,3 @@ def test_self_hosted_other_urls_keep_the_network_download():
 
 def test_self_hosted_storage_failure_returns_none():
     assert "missing None" in _run(SELF_HOSTED="true")
-
-
-def test_upstream_downloads_over_the_network():
-    out = _run(SELF_HOSTED="")
-    assert "own None" in out

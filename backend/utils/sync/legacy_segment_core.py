@@ -1751,27 +1751,3 @@ def finalize_recovered_sync_segment(uid: str, response: dict, private: bool) -> 
     _reprocess_merged_conversations(uid, response)
     if private:
         _finalize_sync_audio_files(uid, response)
-
-
-# ── [fork-only] self-hosted: read sync audio from storage, not over the network ──
-# Signed URLs carry MinIO's tailnet name (S3_PRESIGN_ENDPOINT_URL) so phones can
-# reach them, but pods cannot resolve that name. The download failed, so synced
-# recordings got no speaker match (and were discarded as "owner not proven") and
-# no private-cloud audio (playback was silent). Read our own URLs with storage
-# credentials; any other URL keeps upstream's download.
-import os as _os  # noqa: E402
-
-if _os.getenv('SELF_HOSTED', '').strip().lower() in ('1', 'true', 'yes', 'on'):
-    _upstream_download_audio_bytes = _download_audio_bytes
-
-    @sync_phase('gcs')
-    def _download_audio_bytes(url: str) -> Optional[bytes]:  # noqa: F811
-        from utils.other.minio_storage import read_own_presigned_url
-
-        try:
-            return read_own_presigned_url(url)
-        except ValueError:
-            return _upstream_download_audio_bytes(url)
-        except Exception as e:
-            logger.warning('Speaker ID: failed to read audio from storage: %s', type(e).__name__)
-            return None

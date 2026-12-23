@@ -499,6 +499,15 @@ The `claude` fixer reads these rules. Use them when you fix conflicts by hand.
 - When upstream removes or renames a function that a fork block replaces, find
   the new name and change the fork block. Do not bring the old upstream code
   back.
+- One exception: uploaded recordings. Upstream deleted its in-process upload
+  path in 2026-12, because its servers use a batch pipeline with GPU workers.
+  The fork keeps that path in its own files: `backend/routers/selfhosted_sync.py`
+  (the route), `backend/utils/sync/selfhosted_pipeline.py` (the worker) and
+  `backend/utils/sync/selfhosted_safety_wal.py` (its overlap check).
+  A block at the end of `backend/routers/sync.py` connects them. When
+  `test_selfhosted_sync_upload.py` fails after a sync, upstream removed or
+  changed a helper: fix our files, or copy the helper into them. Do not turn
+  on the `BATCH_*` or `SERVER_BATCH_*` switches.
 - When upstream moves code to a new file, move the fork change to the end of
   that new file. Keep the old upstream file the same as upstream.
 - Check that each fork block still matches upstream's function signature.

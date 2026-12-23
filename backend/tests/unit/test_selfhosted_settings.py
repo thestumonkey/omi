@@ -106,7 +106,7 @@ def test_voice_off_blocks_token_mint_and_relay(monkeypatch, store):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     data, error = asyncio.run(desktop_realtime._post_json("https://api.openai.com/x", "openai", {}, {}))
     assert data is None and error.status_code == 503
-    assert omni_relay._upstream("openai", None) == (None, "live voice is off on this server")
+    assert omni_relay._upstream("openai", "gpt-realtime") == (None, "live voice is off on this server")
 
 
 def test_voice_cloud_uses_providers(monkeypatch, store):
@@ -116,7 +116,7 @@ def test_voice_cloud_uses_providers(monkeypatch, store):
     monkeypatch.setenv("SELF_HOSTED", "true")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     selfhosted_config.write("voice", {"mode": "cloud"})
-    (url, headers), err = omni_relay._upstream("openai", None)
+    (url, headers), err = omni_relay._upstream("openai", "gpt-realtime")
     assert err is None and "api.openai.com" in url
 
 

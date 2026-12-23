@@ -114,9 +114,7 @@ def _bound_code(redirect_uri: str) -> str:
 
 class TestAuthCodeBinding:
     def test_token_rejects_redirect_uri_mismatch(self):
-        with patch(
-            "routers.casdoor_auth.get_auth_code", return_value=_bound_code("omi-computer://auth/callback")
-        ), patch("routers.casdoor_auth.delete_auth_code"):
+        with patch("routers.casdoor_auth.consume_auth_code", return_value=_bound_code("omi-computer://auth/callback")):
             with pytest.raises(HTTPException) as exc:
                 _run(
                     auth_token(
@@ -130,9 +128,7 @@ class TestAuthCodeBinding:
             assert "mismatch" in exc.value.detail.lower()
 
     def test_token_accepts_matching_redirect_uri(self):
-        with patch("routers.casdoor_auth.get_auth_code", return_value=_bound_code("omi://auth/callback")), patch(
-            "routers.casdoor_auth.delete_auth_code"
-        ):
+        with patch("routers.casdoor_auth.consume_auth_code", return_value=_bound_code("omi://auth/callback")):
             result = _run(
                 auth_token(
                     request=MagicMock(),
@@ -147,9 +143,7 @@ class TestAuthCodeBinding:
     def test_token_handles_legacy_format(self):
         """Codes minted before binding rolled out stored tokens directly; still redeemable."""
         legacy = json.dumps({"id_token": "legacy-tok", "access_token": "at"})
-        with patch("routers.casdoor_auth.get_auth_code", return_value=legacy), patch(
-            "routers.casdoor_auth.delete_auth_code"
-        ):
+        with patch("routers.casdoor_auth.consume_auth_code", return_value=legacy):
             result = _run(
                 auth_token(
                     request=MagicMock(),
@@ -161,8 +155,8 @@ class TestAuthCodeBinding:
             assert result["id_token"] == "legacy-tok"
 
     def test_token_is_single_use(self):
-        with patch("routers.casdoor_auth.get_auth_code", return_value=_bound_code("omi://auth/callback")), patch(
-            "routers.casdoor_auth.delete_auth_code"
+        with patch(
+            "routers.casdoor_auth.consume_auth_code", return_value=_bound_code("omi://auth/callback")
         ) as mock_delete:
             _run(
                 auth_token(
@@ -175,7 +169,7 @@ class TestAuthCodeBinding:
             mock_delete.assert_called_once_with("the-code")
 
     def test_token_rejects_expired_code(self):
-        with patch("routers.casdoor_auth.get_auth_code", return_value=None):
+        with patch("routers.casdoor_auth.consume_auth_code", return_value=None):
             with pytest.raises(HTTPException) as exc:
                 _run(
                     auth_token(
@@ -217,7 +211,7 @@ class TestCallbackPage:
             {"type": "http", "method": "GET", "path": "/v1/auth/callback", "headers": [], "query_string": b""}
         )
         with patch.object(
-            casdoor_auth, "get_auth_session", return_value={"redirect_uri": app_redirect_uri, "state": "app-state"}
+            casdoor_auth, "consume_auth_session", return_value={"redirect_uri": app_redirect_uri, "state": "app-state"}
         ), patch.object(casdoor_auth, "_exchange_code_for_tokens", _tokens), patch.object(
             casdoor_auth, "set_auth_code"
         ):

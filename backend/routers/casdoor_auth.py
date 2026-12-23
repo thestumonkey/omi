@@ -35,9 +35,8 @@ from utils.http_client import get_auth_client
 from routers.auth import _build_callback_redirect_url
 
 from database.redis_db import (
-    delete_auth_code,
-    get_auth_code,
-    get_auth_session,
+    consume_auth_code,
+    consume_auth_session,
     set_auth_code,
     set_auth_session,
 )
@@ -181,7 +180,7 @@ async def auth_callback(
     if error:
         raise HTTPException(status_code=400, detail=f"Auth error: {error}")
 
-    session_data = get_auth_session(state)
+    session_data = consume_auth_session(state)
     if not session_data:
         raise HTTPException(status_code=400, detail="Invalid or expired auth session")
 
@@ -201,9 +200,9 @@ async def auth_callback(
     )
 
     return templates.TemplateResponse(
+        request,
         "auth_callback.html",
         {
-            "request": request,
             "code": auth_code,
             "state": session_data.get("state") or "",
             # The page navigates to redirect_url: the app's own scheme (omi://,
@@ -239,13 +238,11 @@ async def auth_token(
     code_verifier = code_verifier if isinstance(code_verifier, str) else None
     use_custom_token = use_custom_token if isinstance(use_custom_token, str) else None
 
-    stored_json = get_auth_code(code)
+    # Single-use: this read also deletes the code, before any further check, so a
+    # mismatched or malformed attempt cannot be retried.
+    stored_json = consume_auth_code(code)
     if not stored_json:
         raise HTTPException(status_code=400, detail="Invalid or expired code")
-
-    # Single-use: consume the code before any further check so a mismatched or
-    # malformed attempt cannot be retried.
-    delete_auth_code(code)
 
     try:
         stored = json.loads(stored_json)
@@ -325,11 +322,8 @@ def _redeem_custom_token(custom_token: str) -> Optional[dict]:
     if not custom_token or not custom_token.startswith(_CUSTOM_TOKEN_PREFIX):
         return None
     handle = custom_token[len(_CUSTOM_TOKEN_PREFIX) :]
-    stored = get_auth_code(handle)
-    if not stored:
-        return None
-    delete_auth_code(handle)
-    return json.loads(stored)
+    stored = consume_auth_code(handle)
+    return json.loads(stored) if stored else None
 
 
 # ── Internal helpers ─────────────────────────────────────────────────────────
